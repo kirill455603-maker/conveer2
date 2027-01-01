@@ -8,14 +8,10 @@ const LevelData = preload("res://scripts/levels.gd")
 const Route = preload("res://scripts/route.gd")
 const STATIONS = LevelData.STATIONS
 const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
-const JUNCTIONS := {
-    "SPAWN": Vector2(360, 975),
-    "J1": Vector2(360, 785),
-    "J2": Vector2(180, 535),
-    "J3": Vector2(540, 535)
-}
+const WARNING_TIME := 1.6
+const MIN_GAP := 1.25
 
-# Edges are keyed by destination since each node has a single parent.
+# Incoming lines are keyed by origin. Outbound tracks are keyed by destination.
 var positions: Dictionary
 var routes: Dictionary
 var tracks: Dictionary
@@ -44,14 +40,31 @@ var charge_until := 0.0
 var failure_reason: String = ""
 
 func _build_tracks(order: Array) -> void:
-    positions = JUNCTIONS.duplicate()
-    routes = {"SPAWN": ["J1"], "J1": ["J2", "J3"], "J2": order.slice(0, 2), "J3": order.slice(2)}
+    var layout: Array = LevelData.MAPS[config.map]
+    positions = {"J1":layout[0], "J2":layout[1], "J3":layout[2]}
+    positions.SPAWN = Vector2(positions.J1.x, 966)
+    positions.WEST = Vector2(79, 912)
+    positions.EAST = Vector2(641, 912)
+    routes = {"J1": ["J2", "J3"], "J2": order.slice(0, 2), "J3": order.slice(2)}
     for i in range(order.size()):
-        positions[order[i]] = Vector2(90 + i * 180, 330)
+        positions[order[i]] = Vector2(90 + i * 180, layout[3][i])
     tracks = make_paths(positions)
 
+func edge(train: Dictionary) -> String:
+    return train.from if config.entries.has(train.from) else train.to
+
 func make_paths(nodes: Dictionary) -> Dictionary:
-    var paths := {"J1": Route.new([nodes.SPAWN, nodes.J1])}
+    var paths := {}
+    for entry in config.entries:
+        var a: Vector2 = nodes[entry]
+        var b: Vector2 = nodes[config.entries[entry]]
+        if entry == "SPAWN":
+            paths[entry] = Route.new([a,b])
+        else:
+            var inset := minf(absf(b.x-a.x),a.y-b.y)
+            var diagonal := Vector2(signf(b.x-a.x),-1)*inset
+            var bend := a.lerp(Vector2(a.x,b.y),0.58) if config.direct else b - diagonal
+            paths[entry] = Route.new([a,bend,b],44)
     for id in SWITCH_IDS:
         var a: Vector2 = nodes[id]
         for target in routes[id]:
@@ -78,6 +91,7 @@ func reset(number: int) -> void:
     config = LevelData.build(level_number)
     _build_tracks(config["order"])
     wave = config["wave"].duplicate(true)
+    _space_arrivals()
     trains.clear()
     switches = {"J1": 0, "J2": 0, "J3": 0}
     if config.linked:
@@ -99,6 +113,35 @@ func reset(number: int) -> void:
     finished = false
     won = false
     failure_reason = ""
+
+# Protect decision time at each physical fork, accounting for the actual
+# approach, speed, bypasses, linked points and second-half platform swap.
+func _space_arrivals() -> void:
+    var last := {}
+    var delay := 0.0
+    for i in range(wave.size()):
+        var spec := wave[i]
+        var left: bool = spec.target in routes.J2
+        if config.swap and i >= LevelData.SWAP_AFTER:
+            left = not left
+        var branch := "J2" if left else "J3"
+        var travel: float = tracks[spec.entry].length / spec.speed
+        var crossings := {}
+        if config.entries[spec.entry] == "J1":
+            crossings.J1 = travel
+            travel += tracks[branch].length / spec.speed
+        crossings["pair" if config.linked else branch] = travel
+        for id in crossings:
+            if last.has(id):
+                delay = maxf(delay, last[id] + MIN_GAP - spec.at - crossings[id])
+        spec.at += delay
+        for id in crossings:
+            last[id] = spec.at + crossings[id]
+
+func warning_entry() -> String:
+    if next_spawn == wave.size() or next_arrival_in() > WARNING_TIME:
+        return ""
+    return wave[next_spawn].entry
 
 func toggle_switch(id: String) -> void:
     if finished or not switches.has(id):
@@ -130,7 +173,7 @@ func preview(index: int) -> Array:
 
 func pending_mail() -> int:
     for train in trains:
-        if train.get("mail", false) and not train.stamped and train.from != "SPAWN":
+        if train.get("mail", false) and not train.stamped and train.to != "J1":
             return train.id
     return -1
 
@@ -166,8 +209,8 @@ func advance(delta: float) -> void:
         trains.append({
             "id": next_spawn,
             "at": float(spec.at),
-            "from": "SPAWN",
-            "to": "J1",
+            "from": spec.entry,
+            "to": config.entries[spec.entry],
             "progress": 0.0,
             "target": str(spec["target"]),
             "speed": float(spec["speed"]),
@@ -200,7 +243,7 @@ func _move_train(train: Dictionary, dt: float) -> bool:
     for _iteration in range(8):
         if distance_left <= 0.0:
             return true
-        var length: float = tracks[train["to"]].length
+        var length: float = tracks[edge(train)].length
         var remaining: float = length * (1.0 - float(train["progress"]))
         if distance_left < remaining:
             train["progress"] = float(train["progress"]) + distance_left / length
@@ -253,7 +296,7 @@ func _fail(reason: String) -> void:
     failure_reason = reason
 
 func train_position(train: Dictionary) -> Vector2:
-    var path: Route = tracks[train.to]
+    var path: Route = tracks[edge(train)]
     return path.at(path.length * train.progress)
 
 func next_target() -> String:

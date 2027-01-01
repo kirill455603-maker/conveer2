@@ -384,9 +384,13 @@ func _hud() -> void:
     elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
         hint = "Пути изменились! Проверь станции."
     elif mail >= 0:
-        hint = "Нажми на конверт для премии!" if DisplayServer.is_touchscreen_available() else "Нажми на конверт или F для премии!"
+        hint = "Нажми на конверт за +150 очков!" if DisplayServer.is_touchscreen_available() else "Конверт или F  ·  +150 очков"
     elif game.charge_until > game.elapsed:
         hint = "За серию получено стоп-время!"
+    elif game.config.direct and game.processed == 0:
+        hint = "Боковые пути идут сразу к стрелкам 2 и 3."
+    elif selected_level in [3,5] and game.processed == 0:
+        hint = "Из входа с кольцом скоро выйдет поезд."
     elif selected_level == 1 and game.next_spawn <= 1:
         hint = "Первый поезд едет к кругу. Путь уже открыт."
         if game.switches.J1 != 0 or game.switches.J2 != 0:
@@ -427,7 +431,8 @@ func _queue() -> void:
     if upcoming == "":
         label("Все в пути",Vector2(174,1164),28,MUTED)
         return
-    label("Далее   ·   %.1f с" % game.next_arrival_in(),Vector2(49,1130),26,MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
+    var side: String = LevelData.ENTRY_NAMES[game.wave[game.next_spawn].entry]
+    label("%s   ·   %.1f с" % [side,game.next_arrival_in()],Vector2(49,1130),26,INK if game.warning_entry() != "" else MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
     for i in range(mini(3, game.wave.size() - game.next_spawn)):
         var train: Dictionary = game.wave[game.next_spawn+i]
         var p := Vector2(73+85*i,1196)
@@ -448,9 +453,10 @@ func _help() -> void:
         shape(SYMBOL[key],p,17,TINT[key])
         box(Rect2(p + Vector2(-24,74),Vector2(48,64)),TINT[key],10,INK,5)
         shape(SYMBOL[key],p + Vector2(0,107),12,Color.WHITE,INK,3)
-    label("Сверяй фигуры",Vector2(360,448),40,INK,800)
-    label("Проведи поезд к станции с такой же",Vector2(360,515),30)
-    label("фигурой и цветом.",Vector2(360,558),30)
+    label("Сверяй фигуры",Vector2(360,414),40,INK,800)
+    label("Веди поезд к станции с тем же знаком.",Vector2(360,476),28,INK,700,630)
+    label("Кольцо и бегущие стрелки показывают,",Vector2(360,529),28,INK,700,630)
+    label("откуда выйдет следующий поезд.",Vector2(360,570),28,INK,700,630)
     for i in range(3):
         var p := Vector2(89,694+i*154)
         if i == 0:
@@ -528,6 +534,8 @@ func _brief() -> void:
     var lines: PackedStringArray = game.config.lesson.split("\n")
     for i in range(lines.size()):
         label(lines[i],Vector2(360,814+i*54),32,INK,700,650)
+    if selected_level in [3,5]:
+        label("Следи за кольцом у входа на линию.",Vector2(360,941),26,MUTED,700,650)
     _button("primary",1070,"Поехали","play",true)
 
 func _diagram(p: Vector2) -> void:

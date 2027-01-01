@@ -72,10 +72,11 @@ func _run_tests() -> void:
         var schedule: Array = game.wave.duplicate(true)
         _dispatch(game)
         print("Shift %02d | %.1f s | min gap %.2f s" % [n,game.elapsed,min_gap])
-        check(min_gap >= 1.25, "Fork spacing on shift %d" % n)
+        check(min_gap >= RailGame.MIN_GAP - 0.0001, "Fork spacing on shift %d" % n)
         check(game.stars() == 3 and game.delivered == schedule.size(), "Perfect delivery on shift %d" % n)
         game.reset(n)
         check(game.wave == schedule and game.score == 0 and game.trains.is_empty(), "Repeatable shift %d" % n)
+    _test_entrances()
     _test_mechanics()
     _test_depot()
     _test_ui()
@@ -108,7 +109,7 @@ func _dispatch(game: RailGame, mail := false) -> void:
                 var key := str(train.id) + id
                 if id in game.SWITCH_IDS and not seen.has(key):
                     seen[key] = true
-                    var crossing: float = game.elapsed + (1.0 - train.progress) * game.tracks[id].length / train.speed
+                    var crossing: float = game.elapsed + (1.0 - train.progress) * game.tracks[game.edge(train)].length / train.speed
                     if last_crossing.has(id):
                         min_gap = minf(min_gap,crossing - last_crossing[id])
                     last_crossing[id] = crossing
@@ -131,6 +132,40 @@ func _dispatch(game: RailGame, mail := false) -> void:
                 var ticket := game.pending_mail()
                 check(game.stamp_mail(ticket) and not game.stamp_mail(ticket),"Stamp exactly once")
         game.advance(0.02)
+
+func _test_entrances() -> void:
+    var game := RailGame.new(3)
+    check(game.warning_entry() == "WEST", "First side departure is announced on its line")
+    var eta := game.next_arrival_in()
+    game.use_hold()
+    game.advance(0.1)
+    check(game.next_arrival_in() == eta and game.warning_entry() == "WEST", "Departure signal freezes with traffic")
+    game.reset(3)
+    for i in range(12):
+        game.advance(0.1)
+    check(game.trains[0].from == "WEST" and game.train_position(game.trains[0]).x < 140, "West train uses its approach")
+    check(game.warning_entry() == "", "Signal clears between departures")
+    var maps := {}
+    for n in range(1,21):
+        game.reset(n)
+        maps[game.positions.J1] = true
+        var entries := {}
+        var valid := true
+        for i in range(game.wave.size()):
+            var spec := game.wave[i]
+            var first: String = game.config.entries[spec.entry]
+            entries[spec.entry] = true
+            var line: RailGame.Route = game.tracks[spec.entry]
+            valid = valid and line.at(0) == game.positions[spec.entry] and line.at(line.length).is_equal_approx(game.positions[first])
+            if first != "J1":
+                var left: bool = spec.target in game.routes.J2
+                if game.config.swap and i >= LevelData.SWAP_AFTER:
+                    left = not left
+                valid = valid and not spec.transfer and first == ("J2" if left else "J3")
+        check(valid and entries.size() == game.config.entries.size(),"All entrances active and connected on shift %d" % n)
+    check(maps.size() == 5,"Five map geometries in the campaign")
+    game.reset(20)
+    check(game.config.tunnel and game.config.linked and game.config.direct and game.config.swap and game.config.reserve, "Final shift combines rules and bypasses")
 
 func _test_mechanics() -> void:
     var game := RailGame.new(7)

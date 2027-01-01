@@ -39,6 +39,16 @@ const REMINDERS := [
     "После 9 рейсов станции поменяются местами."
 ]
 
+# The three forks and the four platform heights, in map order.
+const MAPS := [
+    [Vector2(360,785),Vector2(180,535),Vector2(540,535),[330,330,330,330]],
+    [Vector2(423,740),Vector2(219,577),Vector2(545,499),[375,313,342,307]],
+    [Vector2(310,755),Vector2(159,508),Vector2(499,593),[310,344,322,386]],
+    [Vector2(360,738),Vector2(137,567),Vector2(583,567),[381,313,313,381]],
+    [Vector2(360,796),Vector2(236,526),Vector2(484,526),[310,353,353,310]]
+]
+const APPROACHES := ["SPAWN","WEST","EAST","WEST","SPAWN","EAST","SPAWN","EAST","WEST"]
+const ENTRY_NAMES := {"SPAWN":"Снизу","WEST":"Слева","EAST":"Справа"}
 const DISTRICTS := ["Центр", "Острова", "Парк", "Порт"]
 const ORDERS := [
     ["RED", "YELLOW", "BLUE", "GREEN"],
@@ -55,6 +65,15 @@ static func build(number: int) -> Dictionary:
     var tunnel := level in [9, 10, 12, 14, 20]
     var linked := level in [13, 14, 20]
     var transfer := level in [15, 16, 18, 19]
+    var entries := {"SPAWN":"J1"}
+    if level >= 3:
+        entries.WEST = "J1"
+    if level >= 5:
+        entries.EAST = "J1"
+    # On these maps the outside lines bypass the central fork.
+    var direct := level in [8, 10, 12, 14, 16, 18, 20]
+    if direct:
+        entries = {"SPAWN":"J1", "WEST":"J2", "EAST":"J3"}
     var destinations: Array[String] = ["RED", "BLUE"]
     if level >= 2:
         destinations.append("YELLOW")
@@ -92,18 +111,26 @@ static func build(number: int) -> Dictionary:
             speed += 55.0
         elif kind == "cargo":
             speed -= 26.0
+        var dual := transfer and i % 3 == 0
+        var entry: String = APPROACHES[(i+level) % APPROACHES.size()]
+        if level < 5:
+            entry = "WEST" if level >= 3 and (i+level) % 2 else "SPAWN"
+        if direct:
+            var left: bool = ORDERS[district].find(station) < 2
+            if level >= 19 and i >= SWAP_AFTER:
+                left = not left
+            entry = "SPAWN" if dual or i % 3 == 1 else ("WEST" if left else "EAST")
         if i > 0:
-            var prev: float = wave.back().speed
-            # 530 units to the upper switches. Allow at least 1.25s between crossings.
-            at += maxf(interval, 1.25 + 530.0 / prev - 530.0 / speed)
+            at += interval
         if level >= 19 and i == SWAP_AFTER:
             at += 6.0
         wave.append({
             "at": at, "target": station, "speed": speed, "kind": kind,
-            "transfer": transfer and i % 3 == 0,
+            "transfer": dual, "entry": entry,
             "mail": level >= 17 and i % 4 == 1
         })
     return {
+        "entries": entries, "direct": direct, "map": pair % MAPS.size(),
         "number": level, "district": DISTRICTS[district], "order": ORDERS[district],
         "title": TITLES[level - 1], "wave": wave,
         "lives": 1 if level == 1 else (2 if level < 8 else 3),
