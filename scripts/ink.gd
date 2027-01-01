@@ -126,3 +126,49 @@ func icon(kind: String, p: Vector2, c: Color = INK) -> void:
                 disk(p + Vector2(x,9), 3, PAPER)
                 stroke([p + Vector2(x,15),p + Vector2(x*1.6,23)], c, 5)
             stroke([p + Vector2(-13,21),p + Vector2(13,21)],c,3)
+
+# Shared by the map, the lesson diagrams and the depot preview.
+func carriage(tint: Color, kind: String, skin: String) -> void:
+    var trim := PAPER
+    var shell := INK
+    if skin == "amber":
+        trim = Color("#ffc44d")
+        shell = Color("#663916")
+    elif skin == "polar":
+        trim = Color("#51efd7")
+        shell = Color("#292353")
+    if kind == "express":
+        for y in [-9, 0, 9]:
+            stroke([Vector2(-45,y),Vector2(-69 if y == 0 else -59,y)], tint, 4)
+    if kind == "cargo":
+        box(Rect2(-63,-17,27,34), shell, 6, trim, 3)
+        for x in [-55,-48]:
+            draw_line(Vector2(x,-10),Vector2(x,10),tint,4,true)
+    box(Rect2(-37,-26,74,52), shell, 14, trim, 4)
+    box(Rect2(-29,-18,58,36), tint, 8)
+    box(Rect2(15,-13,8,26), shell, 4)
+    if skin == "polar":
+        for y in [-10,10]:
+            disk(Vector2(28,y),3,trim)
+        for x in [-30,-25]:
+            stroke([Vector2(x,12),Vector2(x+4,0),Vector2(x,-12)],trim,2)
+    elif skin == "amber":
+        for y in [-14,14]:
+            stroke([Vector2(-22,y),Vector2(13,y)],trim,3)
+
+func destination_marks(stops: Array, p: Vector2, radius: float) -> void:
+    if stops.is_empty():
+        label("?",p,29,PAPER,800)
+    elif stops.size() == 1:
+        var key: String = stops[0]
+        shape(SYMBOL[key],p,radius,PAPER if radius <= 11 else TINT[key],INK,3)
+    else:
+        for i in range(2):
+            var key: String = stops[i]
+            var at := p + Vector2((i*2-1)*13,0)
+            shape(SYMBOL[key],at,10,TINT[key],PAPER,3)
+            shape(SYMBOL[key],at,11,Color.TRANSPARENT,INK,2)
+
+func envelope(p: Vector2, c: Color) -> void:
+    box(Rect2(p-Vector2(22,16),Vector2(44,32)),Color.TRANSPARENT,5,c,4)
+    stroke([p+Vector2(-20,-13),p+Vector2(0,2),p+Vector2(20,-13)],c,4)

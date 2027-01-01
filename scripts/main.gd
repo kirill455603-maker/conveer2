@@ -5,6 +5,8 @@ const SaveGame = preload("res://scripts/save_game.gd")
 const Atlas = preload("res://scripts/atlas.gd")
 const Board = preload("res://scripts/board.gd")
 const Effects = preload("res://scripts/effects.gd")
+const Depot = preload("res://scripts/depot.gd")
+const PlayStats = preload("res://scripts/play_stats.gd")
 const REFERENCE := Vector2(720, 1280)
 
 var progress_data := SaveGame.read_progress()
@@ -13,6 +15,9 @@ var game := RailGame.new(selected_level)
 var board := Board.new(game)
 var atlas := Atlas.new()
 var audio := Effects.new()
+var depot := Depot.new()
+var stats := PlayStats.new()
+var active_seconds := 0.0
 var mode := "menu"
 var origin := Vector2.ZERO
 var spread := 0.0
@@ -24,11 +29,14 @@ var clock := 0.0
 var tutorial_done := false
 var result_delay := 0.0
 var previous_best := 0
+var prior_stars := 0
 
 func _ready() -> void:
     add_child(atlas)
     add_child(board)
     add_child(audio)
+    depot.changed.connect(queue_redraw)
+    depot.connect_android()
     game.arrival.connect(_arrival)
     resized.connect(_layout)
     _layout()
@@ -56,13 +64,23 @@ func _show_screen(screen: String) -> void:
     atlas.queue_redraw()
     queue_redraw()
 
-func _start_level(number: int) -> void:
+func _start_level(number: int, retry := false) -> void:
     selected_level = clampi(number, 1, progress_data.unlocked)
     game.reset(selected_level)
     board.reset()
+    prior_stars = _stars()
     previous_best = int(_best(selected_level).get("score", 0))
-    tutorial_done = selected_level != 1 or progress_data.completed > 0
+    tutorial_done = selected_level > 2 or progress_data.completed >= selected_level
     result_delay = 0.0
+    if not retry and selected_level > 1 and selected_level % 2 == 1 and not stats.played(selected_level):
+        _show_screen("brief")
+    else:
+        _depart()
+
+func _depart() -> void:
+    board.skin = depot.current(_stars())
+    active_seconds = 0
+    stats.record(selected_level,"starts")
     _show_screen("playing")
 
 func _arrival(_station: String, points: int) -> void:
@@ -70,6 +88,8 @@ func _arrival(_station: String, points: int) -> void:
 
 func _process(delta: float) -> void:
     clock += delta
+    if depot.busy:
+        depot.poll_timeout()
     if mode == "menu":
         atlas.time = clock
         atlas.queue_redraw()
@@ -80,10 +100,12 @@ func _process(delta: float) -> void:
                 _show_screen("result")
                 return
         elif board.guide.is_empty():
+            active_seconds += minf(delta,0.15)
             game.advance(delta)
             _guide_first_switch()
             if game.finished:
                 result_delay = 0.65
+                stats.record(selected_level,"wins" if game.won else "losses",active_seconds)
                 if game.won:
                     progress_data = SaveGame.record_result(progress_data, selected_level, game.score, game.stars())
                 elif game.mistakes < game.lives:
@@ -95,10 +117,11 @@ func _guide_first_switch() -> void:
     if tutorial_done:
         return
     for train in game.trains:
-        if train.id == 1 and train.to == "J1" and train.progress > 0.32:
+        var id := "J1" if selected_level == 1 else "J2"
+        if train.id == selected_level and train.to == id and train.progress > 0.32:
             tutorial_done = true
-            if game.switches.J1 == 0:
-                board.guide = "J1"
+            if game.switches[id] == 0:
+                board.guide = id
 
 func _notification(what: int) -> void:
     if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED] and mode == "playing" and not game.finished:
@@ -127,11 +150,13 @@ func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         if event.keycode == KEY_ESCAPE:
             _back()
-        elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result"]:
+        elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result", "brief"]:
             _act("primary")
         elif mode == "playing":
             if event.keycode in [KEY_1, KEY_2, KEY_3]:
                 _act(game.SWITCH_IDS[event.keycode-KEY_1])
+            elif event.keycode == KEY_F:
+                _act("stamp_" + str(game.pending_mail()))
             elif event.keycode == KEY_SPACE:
                 _act("hold")
 
@@ -163,6 +188,10 @@ func _act(action: String) -> void:
         board.guide = ""
         audio.cue("switch")
         return
+    if action.begins_with("stamp_"):
+        if mode == "playing" and game.stamp_mail(action.trim_prefix("stamp_").to_int()):
+            audio.cue("bell")
+        return
     if action == "sound":
         audio.toggle()
         queue_redraw()
@@ -173,14 +202,29 @@ func _act(action: String) -> void:
         return
     audio.cue("click")
     match action:
+        "depot":
+            _show_screen("depot")
+        "classic", "amber", "polar":
+            if mode == "depot":
+                depot.select(action,_stars())
+        "restore":
+            depot.restore()
+        "buy":
+            if mode == "depot":
+                depot.buy()
         "primary":
-            if mode == "paused":
+            if mode == "brief":
+                _depart()
+            elif mode == "paused":
                 _show_screen("playing")
             elif mode == "result" and game.won:
                 if selected_level == LevelData.MAX_LEVELS:
                     _show_screen("levels")
                 else:
+                    stats.record(selected_level,"continues")
                     _start_level(selected_level + 1)
+            elif mode == "result":
+                _retry()
             else:
                 _start_level(selected_level)
         "back", "back_help":
@@ -188,15 +232,28 @@ func _act(action: String) -> void:
         "menu", "levels", "paused":
             if mode == "result" and game.won:
                 selected_level = progress_data.unlocked
+            elif mode == "paused" and action == "menu":
+                stats.record(selected_level,"exits",active_seconds)
             _show_screen(action)
         "retry":
-            _start_level(selected_level)
+            _retry()
         "help":
             help_from = mode
             _show_screen("help")
         _:
             if action.is_valid_int():
                 _start_level(action.to_int())
+
+func _retry() -> void:
+    var action := "restarts" if mode == "paused" else ("replays" if game.won else "retries")
+    stats.record(selected_level,action,active_seconds if mode == "paused" else 0.0)
+    _start_level(selected_level,true)
+
+func _stars() -> int:
+    var total := 0
+    for n in range(1,LevelData.MAX_LEVELS+1):
+        total += int(_best(n).get("stars",0))
+    return total
 
 func _best(n: int) -> Dictionary:
     return progress_data.best.get(str(n), {})
@@ -209,6 +266,10 @@ func _draw() -> void:
             _menu()
         "levels":
             _levels()
+        "brief":
+            _brief()
+        "depot":
+            _depot()
         "playing":
             _hud()
         "help":
@@ -244,7 +305,10 @@ func _brand() -> void:
     icon("train", Vector2(112,79))
 
 func _menu() -> void:
-    _brand()
+    buttons.depot = Rect2(36,33,195,92)
+    box(Rect2(36,43,186,72),FAINT if hover == "depot" else PAPER,36,INK,3)
+    icon("train",Vector2(81,79))
+    label("Депо",Vector2(154,78),31,INK,800)
     _utility()
     var title := "Не тот поезд"
     var w := face(800).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,94).x
@@ -257,9 +321,7 @@ func _menu() -> void:
 func _levels() -> void:
     _round_button("back",Vector2(76,80),"back")
     label("Все смены",Vector2(151,78),49,INK,800,330,HORIZONTAL_ALIGNMENT_LEFT)
-    var stars := 0
-    for n in range(1,LevelData.MAX_LEVELS+1):
-        stars += int(_best(n).get("stars",0))
+    var stars := _stars()
     shape("star",Vector2(538,80),23,YELLOW)
     label("%d / 60" % stars,Vector2(620,78),29)
     for row in range(4):
@@ -309,15 +371,30 @@ func _hud() -> void:
     for id in game.SWITCH_IDS:
         if board.guide == "" or board.guide == id:
             buttons[id] = Rect2(board.positions[id]-Vector2(62,62),Vector2(124,124))
+    var mail := game.pending_mail()
+    if mail >= 0:
+        buttons["stamp_" + str(mail)] = Rect2(Board.MAIL_POSITION-Vector2(62,62),Vector2(124,124))
     var hint: String = game.config.intro
     if game.finished and not game.won:
         hint = game.failure_reason
     elif board.guide != "":
-        hint = "Нажми на стрелку 1, чтобы повернуть вправо"
+        hint = "Нажми на стрелку %s, чтобы повернуть вправо" % board.guide.right(1)
     elif game.hold_timer > 0:
         hint = "Время остановлено. Переводи стрелки!"
-    elif selected_level == 1 and game.processed == 0 and (game.switches.J1 != 0 or game.switches.J2 != 0):
-        hint = "К кругу ведут стрелки 1 и 2 влево."
+    elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
+        hint = "Пути изменились! Проверь станции."
+    elif mail >= 0:
+        hint = "Нажми на конверт для премии!" if DisplayServer.is_touchscreen_available() else "Нажми на конверт или F для премии!"
+    elif game.charge_until > game.elapsed:
+        hint = "За серию получено стоп-время!"
+    elif selected_level == 1 and game.next_spawn <= 1:
+        hint = "Первый поезд едет к кругу. Путь уже открыт."
+        if game.switches.J1 != 0 or game.switches.J2 != 0:
+            hint = "К кругу ведут стрелки 1 и 2 влево."
+    elif selected_level == 1 and game.processed == 0:
+        hint = "К квадрату поверни стрелку 1 вправо."
+    elif selected_level == 2 and game.processed < 3:
+        hint = game.config.intro
     elif game.processed > 0:
         if game.combo == 0:
             hint = "Не та станция! Проверь маршрут."
@@ -354,7 +431,7 @@ func _queue() -> void:
     for i in range(mini(3, game.wave.size() - game.next_spawn)):
         var train: Dictionary = game.wave[game.next_spawn+i]
         var p := Vector2(73+85*i,1196)
-        shape(SYMBOL[train.target],p,21 if i == 0 else 16,TINT[train.target],INK,4)
+        destination_marks(game.preview(game.next_spawn+i),p,21 if i == 0 else 16)
         if train.kind == "express":
             stroke([p+Vector2(29,2),p+Vector2(36,-6),p+Vector2(43,2)],INK,4)
         elif train.kind == "cargo":
@@ -404,20 +481,32 @@ func _summary() -> void:
     label(title,Vector2(360,307),72,INK,800,650)
     if game.won:
         for i in range(3):
-            shape("star",Vector2(240+i*120,442),47,YELLOW if i < game.stars() else FAINT)
+            shape("star",Vector2(240+i*120,425),47,YELLOW if i < game.stars() else FAINT)
     elif paused:
-        label("Движение приостановлено",Vector2(360,429),31,MUTED)
+        var lines: PackedStringArray = game.config.lesson.split("\n")
+        for i in range(lines.size()):
+            label(lines[i],Vector2(360,402+i*45),28,MUTED,700,640)
     else:
         label(game.failure_reason,Vector2(360,429),30,RED.darkened(0.15),700,635)
-    var stats := ["Доставлено", "Лучшая серия", "Очки"]
+    var rows := ["Доставлено", "Лучшая серия", "Очки"]
     var values := ["%d / %d" % [game.delivered,game.wave.size()], str(game.best_combo), str(game.score)]
     for i in range(3):
         var y := 566+i*80
-        label(stats[i],Vector2(103,y),31,INK,700,335,HORIZONTAL_ALIGNMENT_LEFT)
+        label(rows[i],Vector2(103,y),31,INK,700,335,HORIZONTAL_ALIGNMENT_LEFT)
         label(values[i],Vector2(617,y),34,INK,800,170,HORIZONTAL_ALIGNMENT_RIGHT)
         draw_line(Vector2(103,y+41),Vector2(617,y+41),FAINT,2)
-    if game.won and game.score > previous_best:
+    if game.won and prior_stars < Depot.GOAL:
+        var stars := _stars()
+        var reward := "В депо открыт «Янтарь»!" if stars >= Depot.GOAL else "«Янтарь» в депо  ·  %d из %d звёзд" % [stars,Depot.GOAL]
+        label(reward,Vector2(360,504),24,INK,800,600)
+    elif game.won and game.mail_count:
+        label("Почта  ·  +%d очков" % (game.mail_count*150),Vector2(360,504),24,INK,800)
+    if game.won and selected_level % 2 == 0 and selected_level < LevelData.MAX_LEVELS:
+        label("Дальше  ·  " + LevelData.TITLES[selected_level],Vector2(360,816),28,BLUE.darkened(0.18),800,620)
+    elif game.won and game.score > previous_best:
         label("Новый рекорд!",Vector2(360,816),28,GREEN.darkened(0.29),800)
+    elif not game.won and not paused:
+        label(game.config.intro,Vector2(360,816),26,MUTED,700,635)
     elif previous_best:
         label("Рекорд   ·   %d" % previous_best,Vector2(360,816),28,MUTED)
     var next := "Дальше" if selected_level < LevelData.MAX_LEVELS else "Все смены"
@@ -427,3 +516,106 @@ func _summary() -> void:
     else:
         _button("levels",1052,"Все смены","grid")
     _button("menu",1167,"В меню","back")
+
+func _brief() -> void:
+    _round_button("back",Vector2(76,80),"back")
+    label("Смена %02d   /   %s" % [selected_level,game.config.district],Vector2(360,80),29,MUTED)
+    label("Новое правило",Vector2(360,229),29,BLUE.darkened(0.15),800)
+    label(game.config.title,Vector2(360,312),60,INK,800,651)
+    var center := Vector2(360,566)
+    box(Rect2(68,418,584,296),WATER.lerp(PAPER,0.52),50)
+    _diagram(center)
+    var lines: PackedStringArray = game.config.lesson.split("\n")
+    for i in range(lines.size()):
+        label(lines[i],Vector2(360,814+i*54),32,INK,700,650)
+    _button("primary",1070,"Поехали","play",true)
+
+func _diagram(p: Vector2) -> void:
+    match selected_level:
+        3, 5:
+            draw_line(p-Vector2(230,0),p+Vector2(230,0),INK,12,true)
+            draw_set_transform(origin+p,0,Vector2.ONE*2.6)
+            carriage(BLUE,"express" if selected_level == 3 else "cargo","classic")
+            destination_marks(["BLUE"],Vector2(-8,0),11)
+            draw_set_transform(origin)
+        7, 13:
+            draw_dashed_line(p-Vector2(154,0),p+Vector2(154,0),BLUE,6,16)
+            disk(p,36,BLUE)
+            if selected_level == 7:
+                icon("retry",p,PAPER)
+            else:
+                arrow(p+Vector2(0,-10),Vector2.LEFT,14,PAPER,5)
+                arrow(p+Vector2(0,10),Vector2.RIGHT,14,PAPER,5)
+            for i in [-1,1]:
+                var q := p+Vector2(154*i,0)
+                disk(q,55,PAPER)
+                ring(q,55,INK,7)
+                arrow(q,Vector2(-i,-1).normalized(),26,INK,9)
+        9, 15, 19:
+            for i in [-1,1]:
+                var q := p+Vector2(158*i,0)
+                disk(q,79,INK)
+                if selected_level == 19:
+                    destination_marks(["RED" if i < 0 else "GREEN"],q,38)
+                elif selected_level == 9 and i > 0:
+                    label("?",q,78,PAPER,800)
+                elif selected_level == 15 and i < 0:
+                    destination_marks(["RED"],q-Vector2(31,0),24)
+                    destination_marks(["BLUE"],q+Vector2(31,0),24)
+                else:
+                    destination_marks(["BLUE"],q,35)
+            arrow(p,Vector2.RIGHT,27,BLUE,9)
+            if selected_level == 19:
+                arrow(p+Vector2(0,51),Vector2.LEFT,27,BLUE,9)
+        11, 17:
+            if selected_level == 11:
+                for i in range(5):
+                    disk(p+Vector2(-213+i*38,0),14,GREEN)
+            else:
+                draw_set_transform(origin+p-Vector2(133,0),0,Vector2.ONE*2.5)
+                envelope(Vector2.ZERO,INK)
+                draw_set_transform(origin)
+            arrow(p,Vector2.RIGHT,22,BLUE,8)
+            disk(p+Vector2(143,0),75,INK)
+            if selected_level == 11:
+                icon("clock",p+Vector2(143,-22),PAPER)
+            label("+1" if selected_level == 11 else "+150",p+Vector2(143,24 if selected_level == 11 else 0),40,YELLOW,800)
+
+func _depot() -> void:
+    _round_button("back",Vector2(76,80),"back")
+    label("Депо",Vector2(360,80),50,INK,800)
+    var stars := _stars()
+    label("Выбери оформление поездов",Vector2(360,212),34,INK,800,630)
+    label("Скорость и очки не изменятся",Vector2(360,265),26,MUTED)
+    var keys := ["classic","amber"]
+    if depot.provider != null:
+        keys.append("polar")
+    for i in range(keys.size()):
+        var key: String = keys[i]
+        var active := key == depot.current(stars)
+        var y := 433+i*218
+        var rect := Rect2(54,y-88,612,176)
+        var can_select := depot.available(key,stars)
+        var caption := "Выбрано" if active else "Выбрать"
+        if can_select:
+            buttons[key] = rect
+        elif key == "amber":
+            caption = "Собери звёзды  %d / %d" % [stars,Depot.GOAL]
+        elif depot.price != "" and not depot.busy:
+            caption = "Купить за " + depot.price
+            buttons.buy = rect
+        else:
+            caption = "RuStore"
+        box(rect,WATER.lerp(PAPER,0.52) if active else PAPER,36,BLUE if active else FAINT,4)
+        draw_set_transform(origin+Vector2(172,y),0,Vector2.ONE*1.78)
+        carriage(RED,"local",key)
+        destination_marks(["RED"],Vector2(-8,0),11)
+        draw_set_transform(origin)
+        label(["Классика","Янтарь","Полярный"][i],Vector2(284,y-29),34,INK,800,346,HORIZONTAL_ALIGNMENT_LEFT)
+        label(caption,Vector2(284,y+30),26,MUTED,700,352,HORIZONTAL_ALIGNMENT_LEFT)
+    if depot.provider != null:
+        label(depot.status,Vector2(360,1011),26,MUTED,700,646)
+        if not depot.busy:
+            _button("restore",1140,"Проверить покупки","retry")
+    else:
+        _button("levels",1010,"Все смены","grid",true)

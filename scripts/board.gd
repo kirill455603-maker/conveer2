@@ -8,11 +8,14 @@ var paths := {}
 var spread := 0.0
 var clock := 0.0
 var guide := ""
+var skin := "classic"
+const MAIL_POSITION := Vector2(560,873)
 
 func _init(model: RailGame) -> void:
     mouse_filter = Control.MOUSE_FILTER_IGNORE
     game = model
     game.arrival.connect(_arrival)
+    game.map_changed.connect(_remap)
     reset()
 
 # Map normalized progress onto a wider diagram without changing simulation time.
@@ -26,6 +29,10 @@ func layout(extra: float) -> void:
         positions[id].y += maxf(0, spread * 0.3 - 115)
     paths = game.make_paths(positions) if spread else game.tracks
     queue_redraw()
+
+func _remap() -> void:
+    layout(spread)
+    effects.clear()
 
 func reset() -> void:
     layout(spread)
@@ -66,6 +73,26 @@ func _draw() -> void:
                 var end: Vector2 = path.at(80)
                 var side := (end-a).orthogonal().normalized() * 7
                 stroke([a+side,end,a-side], Color.WHITE, 4)
+    if game.config.linked:
+        var a: Vector2 = positions.J2
+        var b: Vector2 = positions.J3
+        draw_dashed_line(a,b,BLUE,5,14,true,true)
+        var mid := (a+b)/2
+        disk(mid,25,BLUE)
+        arrow(mid+Vector2(0,-8),Vector2.LEFT,11,PAPER,4)
+        arrow(mid+Vector2(0,8),Vector2.RIGHT,11,PAPER,4)
+    if game.config.spring:
+        var mark: Vector2 = positions.J1 + Vector2(70,0)
+        disk(mark,25,BLUE)
+        icon("retry",mark,PAPER)
+    if game.config.tunnel:
+        for id in ["J2","J3"]:
+            var path = paths[id]
+            for f in [0.26,0.74]:
+                var p: Vector2 = path.at(path.length*f)
+                var normal := Vector2.from_angle(path.angle(path.length*f)).orthogonal()
+                stroke([p-normal*25,p+normal*25],INK,11)
+                stroke([p-normal*16,p+normal*16],PAPER,4)
     for station in game.STATIONS:
         var p: Vector2 = positions[station]
         shape(SYMBOL[station], p, 33, Color.WHITE, INK, 7)
@@ -87,6 +114,11 @@ func _draw() -> void:
         label(str(i+1), p + Vector2(61 if id == "J3" else -61, 0), 25, MUTED, 800)
     for train in game.trains:
         _train(train)
+    if game.pending_mail() >= 0:
+        ring(MAIL_POSITION,53+4*sin(clock*7),YELLOW,5)
+        disk(MAIL_POSITION,46,INK)
+        envelope(MAIL_POSITION,YELLOW)
+        label("+150",MAIL_POSITION+Vector2(0,74),24,INK,800)
     for fx in effects:
         var p: Vector2 = positions[fx.station]
         var color: Color = GREEN.darkened(0.25) if fx.points else RED
@@ -99,19 +131,13 @@ func _train(train: Dictionary) -> void:
     var distance: float = path.length * train.progress
     var p := path.at(distance)
     var angle := path.angle(distance)
-    var tint: Color = TINT[train.target]
+    var stops := game.destinations(train)
+    var tint: Color = TINT[train.target] if stops.size() == 1 else MUTED
     draw_set_transform(p, angle)
-    if train.kind == "express":
-        for y in [-9, 0, 9]:
-            stroke([Vector2(-45,y),Vector2(-69 if y == 0 else -59,y)], tint, 4)
-    if train.kind == "cargo":
-        box(Rect2(-63,-17,27,34), INK, 6, PAPER, 3)
-        for x in [-55,-48]:
-            draw_line(Vector2(x,-10),Vector2(x,10),tint,4,true)
-    box(Rect2(-37,-26,74,52), INK, 14, PAPER, 4)
-    box(Rect2(-29,-18,58,36), tint, 8)
-    box(Rect2(15,-13,8,26), INK, 4)
-    # Destination glyph stays upright, even as the car takes a turn.
+    carriage(tint, train.kind, skin)
     var badge := p - Vector2.from_angle(angle) * 8
     draw_set_transform(Vector2.ZERO)
-    shape(SYMBOL[train.target], badge, 11, Color.WHITE, INK, 3)
+    destination_marks(stops,badge,11)
+    if train.stamped:
+        disk(p+Vector2(25,20),13,YELLOW)
+        shape("star",p+Vector2(25,20),9,INK)

@@ -1,5 +1,6 @@
 extends RefCounted
 ## Pure simulation; independent of the scene tree and rendering.
+signal map_changed
 signal arrival(station: String, points: int)
 
 const HOLD_TIME := 2.4
@@ -37,6 +38,9 @@ var holds: int = 0
 var lives: int = 1
 var finished: bool = false
 var won: bool = false
+var swapped := false
+var mail_count := 0
+var charge_until := 0.0
 var failure_reason: String = ""
 
 func _build_tracks(order: Array) -> void:
@@ -76,6 +80,11 @@ func reset(number: int) -> void:
     wave = config["wave"].duplicate(true)
     trains.clear()
     switches = {"J1": 0, "J2": 0, "J3": 0}
+    if config.linked:
+        switches.J3 = 1
+    swapped = false
+    mail_count = 0
+    charge_until = 0.0
     next_spawn = 0
     processed = 0
     delivered = 0
@@ -95,6 +104,44 @@ func toggle_switch(id: String) -> void:
     if finished or not switches.has(id):
         return
     switches[id] = 1 - int(switches[id])
+    if config.linked and id != "J1":
+        var other := "J2" if id == "J3" else "J3"
+        switches[other] = 1 - switches[id]
+
+func in_tunnel(train: Dictionary) -> bool:
+    return config.tunnel and train.from == "J1"
+
+func destinations(train: Dictionary) -> Array:
+    if in_tunnel(train):
+        return []
+    if train.to == "J1" and train.get("transfer", false):
+        return routes.J2 if train.target in routes.J2 else routes.J3
+    return [train.target]
+
+func preview(index: int) -> Array:
+    var spec := wave[index]
+    if not spec.transfer:
+        return [spec.target]
+    var pair: Array = routes.J2 if spec.target in routes.J2 else routes.J3
+    if config.swap and not swapped and index >= LevelData.SWAP_AFTER:
+        pair = pair.duplicate()
+        pair.reverse()
+    return pair
+
+func pending_mail() -> int:
+    for train in trains:
+        if train.get("mail", false) and not train.stamped and train.from != "SPAWN":
+            return train.id
+    return -1
+
+func stamp_mail(id: int) -> bool:
+    if finished or id < 0 or id != pending_mail():
+        return false
+    for train in trains:
+        if train.id == id:
+            train.stamped = true
+            return true
+    return false
 
 func use_hold() -> bool:
     if finished or holds <= 0 or hold_timer > 0.0:
@@ -124,7 +171,8 @@ func advance(delta: float) -> void:
             "progress": 0.0,
             "target": str(spec["target"]),
             "speed": float(spec["speed"]),
-            "kind": str(spec["kind"])
+            "kind": str(spec["kind"]),
+            "transfer": spec.transfer, "mail": spec.mail, "stamped": false
         })
         next_spawn += 1
     var remaining_trains: Array[Dictionary] = []
@@ -137,6 +185,12 @@ func advance(delta: float) -> void:
     if not finished:
         trains = remaining_trains
         _check_collisions()
+        if config.swap and not swapped and processed == LevelData.SWAP_AFTER and trains.is_empty():
+            swapped = true
+            var order: Array = config.order.duplicate()
+            order.reverse()
+            _build_tracks(order)
+            map_changed.emit()
     if not finished and next_spawn == wave.size() and trains.is_empty():
         finished = true
         won = mistakes < lives
@@ -160,6 +214,12 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 combo += 1
                 best_combo = maxi(best_combo, combo)
                 var earned := 100 + mini(combo * 20, 200)
+                if train.get("stamped", false):
+                    earned += 150
+                    mail_count += 1
+                if config.reserve and combo % 5 == 0 and holds < 2:
+                    holds += 1
+                    charge_until = elapsed + 1.5
                 score += earned
                 arrival.emit(arrived, earned)
             else:
@@ -171,6 +231,8 @@ func _move_train(train: Dictionary, dt: float) -> bool:
             return false
         train["from"] = arrived
         train["to"] = outbound(arrived)
+        if config.spring and arrived == "J1":
+            switches.J1 = 0
         train["progress"] = 0.0
     return true
 
