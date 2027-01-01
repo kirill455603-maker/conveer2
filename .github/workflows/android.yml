@@ -18,13 +18,21 @@ jobs:
     timeout-minutes: 8
     container:
       image: barichello/godot-ci:4.8
+    # Actions overrides HOME. The image ships Godot templates and Android
+    # export settings (including its debug key) under /root.
+    env:
+      XDG_DATA_HOME: /root/.local/share
+      XDG_CONFIG_HOME: /root/.config
     steps:
       - uses: actions/checkout@v4
+      - name: Install Android packages required by Godot 4.8
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.1.0" "platforms;android-36"
       - name: Import project in Godot 4.8
         run: godot --headless --path . --editor --import --quit
       - name: Deterministic gameplay tests
         run: timeout 60s godot --headless --path . -s res://tests/test_game.gd
-      - name: Build unsigned-for-release Android debug APK
+      - name: Build Android debug APK
         run: |
           mkdir -p build
           godot --headless --path . --export-debug "Android" build/not-that-train-debug.apk
