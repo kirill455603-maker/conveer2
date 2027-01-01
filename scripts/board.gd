@@ -2,6 +2,9 @@ extends "res://scripts/ink.gd"
 const RailGame = preload("res://scripts/rail_game.gd")
 var game: RailGame
 var angles := {}
+var last_route := {}
+var ripples := {}
+var swap_age := 2.0
 var effects: Array[Dictionary] = []
 var positions := {}
 var paths := {}
@@ -31,6 +34,7 @@ func layout(extra: float) -> void:
     queue_redraw()
 
 func _remap() -> void:
+    swap_age = 0.0
     layout(spread)
     effects.clear()
 
@@ -38,8 +42,11 @@ func reset() -> void:
     layout(spread)
     effects.clear()
     guide = ""
+    swap_age = 2.0
     for id in game.SWITCH_IDS:
         angles[id] = _direction(id)
+        last_route[id] = game.outbound(id)
+        ripples[id] = 1.0
 
 func _direction(id: String) -> float:
     return paths[game.outbound(id)].angle(0)
@@ -49,7 +56,12 @@ func _arrival(station: String, points: int) -> void:
 
 func update_board(dt: float) -> void:
     clock += dt
+    swap_age += dt
     for id in game.SWITCH_IDS:
+        if last_route[id] != game.outbound(id):
+            last_route[id] = game.outbound(id)
+            ripples[id] = 0.0
+        ripples[id] = minf(1.0,ripples[id]+dt*1.9)
         angles[id] = rotate_toward(angles[id], _direction(id), dt * 13.0)
     for fx in effects:
         fx.age += dt
@@ -58,6 +70,8 @@ func update_board(dt: float) -> void:
     queue_redraw()
 
 func _draw() -> void:
+    if game.hold_timer > 0:
+        _time_field()
     for entry in game.config.entries:
         _entrance(entry)
     # Each terminal retains its identity when the points change.
@@ -75,6 +89,11 @@ func _draw() -> void:
                 var end: Vector2 = path.at(80)
                 var side := (end-a).orthogonal().normalized() * 7
                 stroke([a+side,end,a-side], Color.WHITE, 4)
+                var t: float = ripples[source]
+                if t < 1:
+                    var spark: Vector2 = path.at(44+(path.length-86)*t)
+                    disk(spark,14,Color(PAPER,0.28))
+                    glint(spark,12,PAPER)
     if game.config.linked:
         var a: Vector2 = positions.J2
         var b: Vector2 = positions.J3
@@ -97,11 +116,25 @@ func _draw() -> void:
                 stroke([p-normal*16,p+normal*16],PAPER,4)
     for station in game.STATIONS:
         var p: Vector2 = positions[station]
-        shape(SYMBOL[station], p, 33, Color.WHITE, INK, 7)
-        shape(SYMBOL[station], p, 19, TINT[station])
+        var scale_factor := 1.0
+        for fx in effects:
+            if fx.station == station:
+                if fx.points:
+                    scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*0.18
+                else:
+                    p.x += sin(fx.age*49)*maxf(0,1.0-fx.age*3)*11
+        if swap_age < 0.8:
+            var u := clampf((swap_age-p.x*0.00025)/0.55,0,1)
+            p.y += 38*(1-u)*cos(u*PI*2)
+            ring(p,41+u*39,Color(TINT[station],1-u),4)
+        shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
+        shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
     for i in range(3):
         var id: String = game.SWITCH_IDS[i]
         var p: Vector2 = positions[id]
+        if ripples[id] < 1:
+            var t: float = ripples[id]
+            ring(p,44+30*t,Color(BLUE,1-t),6-4*t)
         if id == guide:
             var phase := fposmod(clock, 1)
             ring(p, 45 + phase*24, Color(BLUE,1.0-phase), 6)
@@ -121,6 +154,14 @@ func _draw() -> void:
         var color: Color = GREEN.darkened(0.25) if fx.points else RED
         var fade := clampf((0.78 - fx.age) * 3, 0, 1)
         ring(p, 42 + fx.age * 44, Color(color,fade*0.65), 4)
+        if fx.points:
+            for i in range(10):
+                var u := minf(1,fx.age*1.5)
+                var dir := Vector2.RIGHT.rotated((i+0.25)*TAU/10)
+                var radius := 43+(1-pow(1-u,3))*(34+i%3*13)
+                var particle := p + dir*radius + Vector2.DOWN*48*u*u
+                var tint: Color = TINT[fx.station] if i%2 else YELLOW
+                glint(particle,(1-u)*12+1,Color(tint,1-u))
         label("+%d" % fx.points if fx.points else "Мимо", p - Vector2(0,59+fx.age*30), 28, Color(color,fade), 800)
 
 # The ripple, filling rim and moving arrows share the simulation clock:
@@ -159,7 +200,15 @@ func _train(train: Dictionary) -> void:
     var angle := path.angle(distance)
     var stops := game.destinations(train)
     var tint: Color = TINT[train.target] if stops.size() == 1 else MUTED
+    if train.kind == "express":
+        for i in range(8):
+            var behind := distance-40-i*10
+            if behind < 0:
+                break
+            disk(path.at(behind),14-i,Color(tint,0.36-i*0.04))
+    disk(p+Vector2(1,6),30,Color(INK,0.11))
     draw_set_transform(p, angle)
+    draw_colored_polygon([Vector2(26,-10),Vector2(69,-21),Vector2(69,21),Vector2(26,10)],Color(YELLOW,0.17))
     carriage(tint, train.kind, skin)
     var badge := p - Vector2.from_angle(angle) * 8
     draw_set_transform(Vector2.ZERO)
@@ -167,3 +216,15 @@ func _train(train: Dictionary) -> void:
     if train.stamped:
         disk(p+Vector2(25,20),13,YELLOW)
         shape("star",p+Vector2(25,20),9,INK)
+
+func _time_field() -> void:
+    var elapsed := RailGame.HOLD_TIME-game.hold_timer
+    var intensity := minf(1.0, minf(elapsed*6,game.hold_timer*4))
+    var center: Vector2 = positions.J1
+    disk(center,690+spread,Color(BLUE,0.09*intensity))
+    for i in range(3):
+        var t := fposmod(elapsed*0.52+i/3.0,1.0)
+        ring(center,50+t*500,Color(BLUE,0.28*(1-t)*intensity),5-3*t)
+    for i in range(24):
+        var p := Vector2(30+fposmod(i*173,660),285+fposmod(i*79-elapsed*39,700))
+        glint(p,5+4*sin(clock*4+i),Color(BLUE,0.55*intensity))

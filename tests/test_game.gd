@@ -67,6 +67,7 @@ func _run_tests() -> void:
     ])
     crash.advance(0.01)
     check(crash.finished and not crash.won, "Collision is detected")
+    check(not crash.can_revive(), "Collision does not spend the last life")
     for n in range(1, LevelData.MAX_LEVELS + 1):
         game.reset(n)
         var schedule: Array = game.wave.duplicate(true)
@@ -80,6 +81,7 @@ func _run_tests() -> void:
     _test_mechanics()
     _test_depot()
     _test_ui()
+    _test_monetization()
     var prior: Dictionary = {"unlocked": 1, "best": {}, "completed": 0}
     var saved: Dictionary = SaveGame.record_result(prior, 1, 1000, 3, TEST_SAVE)
     check(int(saved["unlocked"]) == 2, "Winning unlocks next level")
@@ -263,3 +265,123 @@ func _test_ui() -> void:
         ui._act("retry")
         check(ui.mode == "playing","Retry skips lesson")
     ui.free()
+
+class TestAd:
+    signal ad_dismissed
+    signal ad_failed_to_show(error)
+    signal ad_rewarded(info)
+    var shows := 0
+    var disposed := false
+    var show_result := OK
+
+    func show() -> int:
+        shows += 1
+        return show_result
+
+    func dispose() -> void:
+        disposed = true
+
+func _cache(ui, kind: String) -> TestAd:
+    var ad := TestAd.new()
+    ui.ads._loaded(ad,kind)
+    return ad
+
+func _lose(ui) -> void:
+    ui._start_level(1,true)
+    ui._act("J2")
+    for frame in range(90):
+        ui._process(0.1)
+        if ui.mode == "result":
+            break
+    check(ui.mode == "result" and ui.game.can_revive(),"Life exhausted at first wrong station")
+
+func _test_monetization() -> void:
+    var ui = preload("res://scenes/main.tscn").instantiate()
+    root.add_child(ui)
+    ui.audio.enabled = false
+    ui.stats = PlayStats.new(STATS_SAVE)
+    ui.progress_data = {"unlocked": 2, "best": {}, "completed": 1}
+    _lose(ui)
+    check(not ui._can_continue(),"No empty offer when offline")
+    var reward := _cache(ui,"rewarded")
+    var inter := _cache(ui,"interstitial")
+    var time: float = ui.game.elapsed
+    ui._act("revive")
+    ui._back()
+    ui._act("revive")
+    ui._act("primary")
+    check(reward.shows == 1 and inter.shows == 0 and ui.mode == "result","Reward request locks duplicate input")
+    reward.ad_rewarded.emit(null)
+    check(ui.game.finished,"Wait for video dismissal")
+    reward.ad_dismissed.emit()
+    reward.ad_rewarded.emit(null)
+    check(ui.mode == "playing" and ui.game.elapsed == time and ui.game.hold_timer > 0,"Reward resumes shift with time to act")
+    check(ui.game.lives-ui.game.mistakes == 1 and ui.game.processed == 1,"Exactly one life and no replayed arrival")
+    check(ui.stats.file.get_value("shift_01","video_requests") == 1 and ui.stats.file.get_value("shift_01","video_rewards") == 1,"Reward events recorded once")
+    for frame in range(120):
+        ui._process(0.1)
+    check(ui.mode == "result" and not ui.game.can_revive() and ui.game.processed == 2,"Only one revive per attempt")
+    ui._act("primary")
+    ui._act("menu")
+    check(inter.shows == 1 and ui.mode == "result","One interstitial on leaving lost shift")
+    inter.ad_dismissed.emit()
+    check(ui.mode == "playing" and ui.game.elapsed == 0,"Retry proceeds after closing ad")
+    _lose(ui)
+    reward = _cache(ui,"rewarded")
+    ui._act("revive")
+    reward.ad_dismissed.emit()
+    check(ui.game.finished,"Closing alone is not a reward")
+    reward.ad_rewarded.emit(null)
+    check(ui.game.revived and not ui.game.finished,"Late reward after dismissal")
+    _lose(ui)
+    reward = _cache(ui,"rewarded")
+    ui._act("revive")
+    reward.ad_dismissed.emit()
+    ui.ads.deadline = 0
+    ui.ads._process(0.01)
+    check(ui.pending_action == "" and not ui.game.revived,"Dismissal without reward returns to result")
+    var later := _cache(ui,"rewarded")
+    ui._act("revive")
+    reward.ad_rewarded.emit(null)
+    later.ad_failed_to_show.emit(null)
+    check(not ui.game.revived and ui.pending_action == "","Stale event or failed ad never grants life")
+    inter = _cache(ui,"interstitial")
+    inter.show_result = ERR_UNAVAILABLE
+    ui._back()
+    check(ui.mode == "menu" and inter.shows == 1,"Ad error cannot block exit")
+    ui._start_level(1)
+    _dispatch(ui.game)
+    ui._show_screen("result")
+    inter = _cache(ui,"interstitial")
+    ui._act("primary")
+    inter.ad_dismissed.emit()
+    check(inter.shows == 1 and ui.selected_level == 2,"Interstitial on next shift after victory")
+    _lose(ui)
+    reward = _cache(ui,"rewarded")
+    inter = _cache(ui,"interstitial")
+    ui.depot._receipts({Depot.REMOVE_ADS: true})
+    ui._act("revive")
+    check(ui.game.revived and reward.shows == 0 and reward.disposed,"Ad-free user gets life without video")
+    check(ui.stats.file.get_value("shift_01","revivals") == 3 and ui.stats.file.get_value("shift_01","video_rewards") == 2,"Free revival is not a video reward")
+    for frame in range(120):
+        ui._process(0.1)
+    ui._back()
+    check(inter.disposed and inter.shows == 0 and ui.mode == "menu","Ad-free entitlement suppresses interstitial")
+    ui.free()
+    var last := RailGame.new(1)
+    last.wave.resize(1)
+    last.toggle_switch("J2")
+    for frame in range(80):
+        last.advance(0.1)
+    check(last.revive() and not last.revive() and last.processed == 0 and last.next_spawn == 0,"Fatal last train must be retried")
+    _dispatch(last)
+    check(last.won and last.delivered == 1 and last.stars() == 2,"Retry retains original mistake")
+    var blocked := RailGame.new(1)
+    blocked.wave[1].at -= 0.6
+    blocked.toggle_switch("J2")
+    for frame in range(80):
+        blocked.advance(0.1)
+    check(blocked._has_stranded_train() and blocked.revive(),"An already misrouted train cannot waste the reward")
+    check(blocked.next_spawn == 1 and blocked.trains.is_empty() and blocked.next_target() == "BLUE","Reissue pending trains in order")
+    _dispatch(blocked)
+    check(blocked.won and blocked.delivered == 5 and blocked.processed == 6,"Recovered shift can be completed without replaying deliveries")

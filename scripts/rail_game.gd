@@ -37,6 +37,8 @@ var won: bool = false
 var swapped := false
 var mail_count := 0
 var charge_until := 0.0
+var revived := false
+var fatal_id := -1
 var failure_reason: String = ""
 
 func _build_tracks(order: Array) -> void:
@@ -112,6 +114,8 @@ func reset(number: int) -> void:
     lives = int(config["lives"])
     finished = false
     won = false
+    revived = false
+    fatal_id = -1
     failure_reason = ""
 
 # Protect decision time at each physical fork, accounting for the actual
@@ -193,6 +197,51 @@ func use_hold() -> bool:
     hold_timer = HOLD_TIME
     return true
 
+func can_revive() -> bool:
+    return finished and not won and not revived and fatal_id >= 0 and mistakes == lives
+
+func revive() -> bool:
+    if not can_revive():
+        return false
+    revived = true
+    lives += 1
+    finished = false
+    failure_reason = ""
+    hold_timer = HOLD_TIME
+    # If the last arrival was fatal, retry it instead of winning on payment.
+    if processed == wave.size():
+        processed -= 1
+        next_spawn -= 1
+        wave[next_spawn] = wave[fatal_id].duplicate()
+        wave[next_spawn].at = elapsed + WARNING_TIME
+    elif _has_stranded_train():
+        # A second wrong turn may already be irreversible. Reissue only the
+        # trains still on the map, preserving their gaps and the next departures.
+        var pending: Array[Dictionary] = []
+        for train in trains:
+            var spec := wave[train.id].duplicate()
+            spec.stamped = train.stamped
+            pending.append(spec)
+        var delay: float = elapsed + WARNING_TIME - pending[0].at
+        next_spawn = processed
+        for i in range(pending.size()):
+            wave[next_spawn+i] = pending[i]
+        for i in range(next_spawn,wave.size()):
+            wave[i].at += delay
+        trains.clear()
+    return true
+
+func _has_stranded_train() -> bool:
+    for train in trains:
+        if train.to == "J1":
+            continue
+        if train.to in STATIONS:
+            if train.to != train.target:
+                return true
+        elif not train.target in routes[train.to]:
+            return true
+    return false
+
 func advance(delta: float) -> void:
     if finished:
         return
@@ -215,18 +264,20 @@ func advance(delta: float) -> void:
             "target": str(spec["target"]),
             "speed": float(spec["speed"]),
             "kind": str(spec["kind"]),
-            "transfer": spec.transfer, "mail": spec.mail, "stamped": false
+            "transfer": spec.transfer, "mail": spec.mail, "stamped": spec.get("stamped",false)
         })
         next_spawn += 1
     var remaining_trains: Array[Dictionary] = []
-    for train in trains:
+    for i in range(trains.size()):
+        var train := trains[i]
         var since_spawn := elapsed - float(train.get("at", 0.0))
         if _move_train(train, minf(dt, since_spawn)):
             remaining_trains.append(train)
         if finished:
+            remaining_trains.append_array(trains.slice(i+1))
             break
+    trains = remaining_trains
     if not finished:
-        trains = remaining_trains
         _check_collisions()
         if config.swap and not swapped and processed == LevelData.SWAP_AFTER and trains.is_empty():
             swapped = true
@@ -270,6 +321,7 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 arrival.emit(arrived, 0)
                 combo = 0
                 if mistakes >= lives:
+                    fatal_id = train.id
                     _fail("Поезд прибыл не на свою станцию.")
             return false
         train["from"] = arrived

@@ -5,6 +5,7 @@ const SaveGame = preload("res://scripts/save_game.gd")
 const Atlas = preload("res://scripts/atlas.gd")
 const Board = preload("res://scripts/board.gd")
 const Effects = preload("res://scripts/effects.gd")
+const Ads = preload("res://scripts/ads.gd")
 const Depot = preload("res://scripts/depot.gd")
 const PlayStats = preload("res://scripts/play_stats.gd")
 const REFERENCE := Vector2(720, 1280)
@@ -16,6 +17,11 @@ var board := Board.new(game)
 var atlas := Atlas.new()
 var audio := Effects.new()
 var depot := Depot.new()
+var ads := Ads.new()
+var pending_action := ""
+var ad_notice := ""
+var screen_age := 0.0
+var life_glow := 0.0
 var stats := PlayStats.new()
 var active_seconds := 0.0
 var mode := "menu"
@@ -35,8 +41,12 @@ func _ready() -> void:
     add_child(atlas)
     add_child(board)
     add_child(audio)
-    depot.changed.connect(queue_redraw)
+    add_child(ads)
+    ads.changed.connect(queue_redraw)
+    ads.closed.connect(_ad_closed)
+    depot.changed.connect(_depot_changed)
     depot.connect_android()
+    _depot_changed()
     game.arrival.connect(_arrival)
     resized.connect(_layout)
     _layout()
@@ -54,6 +64,7 @@ func _layout() -> void:
 
 func _show_screen(screen: String) -> void:
     mode = screen
+    screen_age = 0.0
     buttons.clear()
     hover = ""
     mouse_default_cursor_shape = CURSOR_ARROW
@@ -72,6 +83,8 @@ func _start_level(number: int, retry := false) -> void:
     previous_best = int(_best(selected_level).get("score", 0))
     tutorial_done = selected_level > 2 or progress_data.completed >= selected_level
     result_delay = 0.0
+    life_glow = 0.0
+    ad_notice = ""
     if not retry and selected_level > 1 and selected_level % 2 == 1 and not stats.played(selected_level):
         _show_screen("brief")
     else:
@@ -88,6 +101,9 @@ func _arrival(_station: String, points: int) -> void:
 
 func _process(delta: float) -> void:
     clock += delta
+    screen_age += delta
+    if mode == "result" and screen_age < 2.5:
+        queue_redraw()
     if depot.busy:
         depot.poll_timeout()
     if mode == "menu":
@@ -100,13 +116,14 @@ func _process(delta: float) -> void:
                 _show_screen("result")
                 return
         elif board.guide.is_empty():
+            life_glow = maxf(0.0, life_glow-delta)
             active_seconds += minf(delta,0.15)
             game.advance(delta)
             _guide_first_switch()
             if game.finished:
                 result_delay = 0.65
-                stats.record(selected_level,"wins" if game.won else "losses",active_seconds)
                 if game.won:
+                    stats.record(selected_level,"wins",active_seconds)
                     progress_data = SaveGame.record_result(progress_data, selected_level, game.score, game.stars())
                 elif game.mistakes < game.lives:
                     audio.cue("buzz")
@@ -133,6 +150,8 @@ func _notification(what: int) -> void:
             _back()
 
 func _back() -> void:
+    if pending_action != "":
+        return
     match mode:
         "playing":
             if not game.finished:
@@ -178,7 +197,66 @@ func _gui_input(event: InputEvent) -> void:
         _act(hit)
         accept_event()
 
+func _depot_changed() -> void:
+    # Wait for the first receipt check. A returning buyer should never see an
+    # interstitial while RuStore is resolving ownership or is offline.
+    ads.allow_ads((depot.provider == null or depot.verified) and not depot.owns(Depot.REMOVE_ADS))
+    queue_redraw()
+
+func _can_continue() -> bool:
+    return game.can_revive() and (depot.owns(Depot.REMOVE_ADS) or ads.available(Ads.VIDEO))
+
+func _continue_shift() -> void:
+    if not game.revive():
+        return
+    stats.record(selected_level,"revivals")
+    board.effects.clear()
+    life_glow = RailGame.HOLD_TIME
+    ad_notice = ""
+    _show_screen("playing")
+    audio.cue("bell")
+
+func _ad_closed(rewarded: bool) -> void:
+    var action := pending_action
+    pending_action = ""
+    if action == "" or mode != "result":
+        return
+    if action == "revive":
+        if rewarded:
+            stats.record(selected_level,"video_rewards")
+            _continue_shift()
+        else:
+            ad_notice = "Просмотр не подтверждён. Жизнь не добавлена."
+            queue_redraw()
+    else:
+        _execute(action)
+
 func _act(action: String) -> void:
+    if pending_action != "":
+        return
+    if mode == "result":
+        if action == "revive":
+            if depot.owns(Depot.REMOVE_ADS):
+                _continue_shift()
+            elif _can_continue():
+                stats.record(selected_level,"video_requests")
+                pending_action = action
+                if not ads.present(Ads.VIDEO):
+                    _ad_closed(false)
+                queue_redraw()
+            return
+        if not action in ["primary","retry","levels","menu"]:
+            return
+        if not game.won:
+            stats.record(selected_level,"losses",active_seconds)
+        pending_action = action
+        if ads.present(Ads.BREAK):
+            queue_redraw()
+            return
+        pending_action = ""
+    _execute(action)
+
+func _execute(action: String) -> void:
     if mode == "playing" and game.finished:
         return
     if action in game.SWITCH_IDS:
@@ -212,6 +290,9 @@ func _act(action: String) -> void:
         "buy":
             if mode == "depot":
                 depot.buy()
+        "remove_ads":
+            if mode == "depot":
+                depot.buy(Depot.REMOVE_ADS)
         "primary":
             if mode == "brief":
                 _depart()
@@ -362,9 +443,13 @@ func _hud() -> void:
     for i in range(game.lives):
         var p := Vector2(652+spread-43*i,178)
         if i < game.lives - game.mistakes:
-            disk(p,14,RED)
+            var beat := 1.0
+            if life_glow > 0:
+                beat += 0.26*pow(sin(life_glow*6),2)
+                ring(p,23+5*cos(life_glow*6),Color(RED,0.44),3)
+            heart(p,16*beat,RED)
         else:
-            ring(p,12,FAINT)
+            heart(p,15,FAINT)
     var step := (632.0 + spread * 2) / game.wave.size()
     for i in range(game.wave.size()):
         box(Rect2(44-spread+i*step,222,step-4,9), INK if i < game.processed else FAINT, 4)
@@ -379,6 +464,8 @@ func _hud() -> void:
         hint = game.failure_reason
     elif board.guide != "":
         hint = "Нажми на стрелку %s, чтобы повернуть вправо" % board.guide.right(1)
+    elif life_glow > 0:
+        hint = "Ещё одна жизнь! Проверь стрелки."
     elif game.hold_timer > 0:
         hint = "Время остановлено. Переводи стрелки!"
     elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
@@ -466,7 +553,7 @@ func _help() -> void:
             disk(p,35,INK)
             icon("clock",p,PAPER)
         else:
-            disk(p,15,RED)
+            heart(p,19,RED)
         var lines: Array = [
             ["Коснись стрелки, чтобы сменить", "путь до прибытия поезда."],
             ["Стоп-время даёт 2,4 секунды", "на перевод стрелок."],
@@ -478,6 +565,8 @@ func _help() -> void:
 
 func _summary() -> void:
     var paused := mode == "paused"
+    if game.won:
+        _confetti()
     _brand()
     if paused:
         _utility()
@@ -487,7 +576,21 @@ func _summary() -> void:
     label(title,Vector2(360,307),72,INK,800,650)
     if game.won:
         for i in range(3):
-            shape("star",Vector2(240+i*120,425),47,YELLOW if i < game.stars() else FAINT)
+            var p := Vector2(240+i*120,425)
+            var t := clampf((screen_age-i*0.14)/0.42,0,1)
+            shape("star",p,47,FAINT)
+            if i < game.stars() and t > 0.0:
+                var bounce := 1+2.7*pow(t-1,3)+1.7*pow(t-1,2)
+                shape("star",p,47*bounce,YELLOW)
+                if t < 1:
+                    ring(p,38+42*t,Color(YELLOW,1-t),4)
+                    for j in range(5):
+                        glint(p+Vector2.UP.rotated(j*TAU/5)*(41+29*t),1+10*sin(t*PI),Color(YELLOW,1-t))
+    elif not paused and _can_continue():
+        var beat := 1.0+0.12*pow(sin(minf(screen_age,2.4)*PI/0.8),6)
+        heart(Vector2(360,417),50*beat,RED)
+        label("+1",Vector2(360,412),34,PAPER,800)
+        label("Ещё один шанс в этой смене",Vector2(360,504),26,INK,700,630)
     elif paused:
         var lines: PackedStringArray = game.config.lesson.split("\n")
         for i in range(lines.size()):
@@ -496,6 +599,9 @@ func _summary() -> void:
         label(game.failure_reason,Vector2(360,429),30,RED.darkened(0.15),700,635)
     var rows := ["Доставлено", "Лучшая серия", "Очки"]
     var values := ["%d / %d" % [game.delivered,game.wave.size()], str(game.best_combo), str(game.score)]
+    if game.won:
+        var time := clampf(screen_age/0.85,0,1)
+        values[2] = str(roundi(game.score*(1.0-pow(1-time,3))))
     for i in range(3):
         var y := 566+i*80
         label(rows[i],Vector2(103,y),31,INK,700,335,HORIZONTAL_ALIGNMENT_LEFT)
@@ -512,9 +618,22 @@ func _summary() -> void:
     elif game.won and game.score > previous_best:
         label("Новый рекорд!",Vector2(360,816),28,GREEN.darkened(0.29),800)
     elif not game.won and not paused:
-        label(game.config.intro,Vector2(360,816),26,MUTED,700,635)
+        label(ad_notice if ad_notice else game.config.intro,Vector2(360,816),26,MUTED,700,635)
     elif previous_best:
         label("Рекорд   ·   %d" % previous_best,Vector2(360,816),28,MUTED)
+    if pending_action != "":
+        label("Ждём ответ рекламной сети…",Vector2(360,1010),29,MUTED)
+        return
+    # Keep retry in the same place if a video loads while the player is tapping.
+    if not paused and game.can_revive() and (ads.units.has(Ads.VIDEO) or _can_continue()):
+        if _can_continue():
+            var title_life := "Получить жизнь" if depot.owns(Depot.REMOVE_ADS) else "+1 жизнь за видео"
+            _button("revive",933,title_life,"play",true)
+        else:
+            label("Видео пока недоступно",Vector2(360,933),27,MUTED)
+        _button("primary",1052,"Ещё раз","retry",not _can_continue())
+        _button("menu",1167,"В меню","back")
+        return
     var next := "Дальше" if selected_level < LevelData.MAX_LEVELS else "Все смены"
     _button("primary",933,"Продолжить" if paused else (next if game.won else "Ещё раз"),"play",true)
     if paused or game.won:
@@ -593,15 +712,16 @@ func _depot() -> void:
     _round_button("back",Vector2(76,80),"back")
     label("Депо",Vector2(360,80),50,INK,800)
     var stars := _stars()
-    label("Выбери оформление поездов",Vector2(360,212),34,INK,800,630)
-    label("Скорость и очки не изменятся",Vector2(360,265),26,MUTED)
+    var store := depot.provider != null
+    label("Выбери оформление поездов",Vector2(360,180 if store else 212),34,INK,800,630)
+    label("Скорость и очки не изменятся",Vector2(360,227 if store else 265),26,MUTED)
     var keys := ["classic","amber"]
     if depot.provider != null:
         keys.append("polar")
     for i in range(keys.size()):
         var key: String = keys[i]
         var active := key == depot.current(stars)
-        var y := 433+i*218
+        var y := 352+i*188 if store else 433+i*218
         var rect := Rect2(54,y-88,612,176)
         var can_select := depot.available(key,stars)
         var caption := "Выбрано" if active else "Выбрать"
@@ -609,8 +729,8 @@ func _depot() -> void:
             buttons[key] = rect
         elif key == "amber":
             caption = "Собери звёзды  %d / %d" % [stars,Depot.GOAL]
-        elif depot.price != "" and not depot.busy:
-            caption = "Купить за " + depot.price
+        elif depot.price(Depot.PRODUCT) != "" and not depot.busy:
+            caption = "Купить за " + depot.price(Depot.PRODUCT)
             buttons.buy = rect
         else:
             caption = "RuStore"
@@ -622,8 +742,41 @@ func _depot() -> void:
         label(["Классика","Янтарь","Полярный"][i],Vector2(284,y-29),34,INK,800,346,HORIZONTAL_ALIGNMENT_LEFT)
         label(caption,Vector2(284,y+30),26,MUTED,700,352,HORIZONTAL_ALIGNMENT_LEFT)
     if depot.provider != null:
-        label(depot.status,Vector2(360,1011),26,MUTED,700,646)
+        if not ads.units.is_empty() or depot.owns(Depot.REMOVE_ADS):
+            var rect := Rect2(54,836,612,168)
+            var bought := depot.owns(Depot.REMOVE_ADS)
+            var price := depot.price(Depot.REMOVE_ADS)
+            var caption := "Куплено" if bought else "RuStore"
+            if not bought and not depot.busy and price != "":
+                caption = "Купить за " + price
+                buttons.remove_ads = rect
+            box(rect,INK,36)
+            label("Без рекламы",Vector2(88,888),32,PAPER,800,268,HORIZONTAL_ALIGNMENT_LEFT)
+            label(caption,Vector2(634,888),27,YELLOW,800,255,HORIZONTAL_ALIGNMENT_RIGHT)
+            label("Одна доп. жизнь за смену без видео",Vector2(360,950),26,PAPER,700,556)
+        label(depot.status,Vector2(360,1050),26,MUTED,700,646)
         if not depot.busy:
             _button("restore",1140,"Проверить покупки","retry")
     else:
         _button("levels",1010,"Все смены","grid",true)
+
+# Two small fountains at the platform edges, clear of the result and controls.
+func _confetti() -> void:
+    if screen_age >= 2.3:
+        return
+    for i in range(52):
+        var time := screen_age - (i%7)*0.043
+        if time <= 0 or time >= 1.9:
+            continue
+        var side := -1 if i%2 else 1
+        var speed := 470.0 + (i*37)%360
+        var drift := 48.0 + (i*93)%240
+        var p := Vector2(360+side*(388-drift*time),462-speed*time+460*time*time)
+        if p.y > 485 or (absf(p.x-360) < 280 and p.y > 155):
+            continue
+        if (p.x < 148 and p.y < 125) or (absf(p.y-307) < 53 and absf(p.x-360) < 338):
+            continue
+        var tint: Color = [RED,BLUE,YELLOW,GREEN][i%4]
+        var dir := Vector2.from_angle(i+time*(4+i%6))
+        var d := dir*(3+6*absf(sin(i+time*5)))
+        stroke([p-d,p+d],Color(tint,clampf((1.9-time)*2,0,1)),6)

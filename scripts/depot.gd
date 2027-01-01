@@ -2,12 +2,15 @@ extends RefCounted
 ## Only the livery preference is local. Paid access comes from the store.
 signal changed
 const PRODUCT := "polar_train"
+const REMOVE_ADS := "remove_ads"
+const PRODUCTS := [PRODUCT, REMOVE_ADS]
 const ADAPTER := "res://scripts/rustore_pay.gd"
 const GOAL := 12
 const SETTINGS := "user://depot.cfg"
 var selected := "classic"
-var owned := false
-var price := ""
+var rights := {}
+var prices := {}
+var verified := false
 var status := ""
 var busy := false
 var deadline := 0
@@ -26,6 +29,7 @@ func connect_android() -> void:
 
 func attach(client) -> void:
     provider = client
+    provider.receipts.connect(_receipts)
     provider.synced.connect(_synced)
     provider.failed.connect(_failed)
     restore()
@@ -35,40 +39,50 @@ func restore() -> void:
         return
     busy = true
     deadline = Time.get_ticks_msec() + 30000
-    price = ""
+    prices.clear()
     status = "Проверяем покупки…"
     changed.emit()
-    provider.sync(PRODUCT)
+    provider.sync(PRODUCTS)
 
-func buy() -> void:
-    if provider == null or busy or owned or price.is_empty():
+func owns(id: String) -> bool:
+    return rights.has(id)
+
+func price(id: String) -> String:
+    return prices.get(id,"")
+
+func buy(id := PRODUCT) -> void:
+    if provider == null or busy or not id in PRODUCTS or owns(id) or price(id).is_empty():
         return
     busy = true
     deadline = Time.get_ticks_msec() + 300000
     status = "Ожидаем ответ RuStore…"
     changed.emit()
-    provider.buy(PRODUCT)
+    provider.buy(id)
 
 func poll_timeout() -> void:
     if busy and Time.get_ticks_msec() >= deadline:
         # Only allow checking receipts again, never retry a payment automatically.
         _failed()
 
-func _synced(has_product: bool, amount: String) -> void:
-    owned = has_product
+func _receipts(confirmed: Dictionary) -> void:
+    verified = true
+    rights = confirmed.duplicate()
+    changed.emit()
+
+func _synced(amounts: Dictionary) -> void:
     busy = false
-    price = "" if owned else amount
-    status = "" if owned or price != "" else "Покупка сейчас недоступна"
+    prices = amounts.duplicate()
+    status = "" if not prices.is_empty() or rights.size() == PRODUCTS.size() else "Покупки сейчас недоступны"
     changed.emit()
 
 func _failed() -> void:
     busy = false
-    price = ""
+    prices.clear()
     status = "Покупка не подтверждена. Проверь покупки."
     changed.emit()
 
 func available(key: String, stars: int) -> bool:
-    return key == "classic" or (key == "amber" and stars >= GOAL) or (key == "polar" and owned)
+    return key == "classic" or (key == "amber" and stars >= GOAL) or (key == "polar" and owns(PRODUCT))
 
 func current(stars: int) -> String:
     return selected if available(selected, stars) else "classic"

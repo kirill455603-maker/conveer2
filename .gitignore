@@ -11,3 +11,6 @@ build/
 android/build/
 *.keystore
 *.jks
+# Optional Android SDK files installed locally.
+android/.build_version
+addons/yandex_mobile_ads/

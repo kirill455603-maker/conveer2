@@ -172,3 +172,15 @@ func destination_marks(stops: Array, p: Vector2, radius: float) -> void:
 func envelope(p: Vector2, c: Color) -> void:
     box(Rect2(p-Vector2(22,16),Vector2(44,32)),Color.TRANSPARENT,5,c,4)
     stroke([p+Vector2(-20,-13),p+Vector2(0,2),p+Vector2(20,-13)],c,4)
+
+func glint(p: Vector2, radius: float, color: Color) -> void:
+    var points := PackedVector2Array()
+    for i in range(8):
+        points.append(p + Vector2.UP.rotated(i*PI/4) * radius * (1.0 if i%2 == 0 else 0.26))
+    draw_colored_polygon(points,color)
+
+func heart(p: Vector2, r: float, color: Color) -> void:
+    for side in [-1,1]:
+        disk(p+Vector2(side*0.43,-0.26)*r,0.57*r,color)
+    draw_colored_polygon([p+Vector2(-0.88,0.07)*r,p+Vector2(0,-0.38)*r,
+        p+Vector2(0.88,0.07)*r,p+Vector2(0,0.99)*r],color)
