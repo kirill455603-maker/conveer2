@@ -53,13 +53,26 @@ func record_daily(day: int, score: int) -> void:
             file.erase_section_key("days", str(dates[i]))
     file.save(path)
 
+# 0.5.0 grouped the endless activity into rounds. Those achievements stay
+# intact in the old section, but cumulative scores across resets cannot be a
+# continuous-run record and a round is not the number of delivered trains.
 func best_round() -> int:
     return maxi(0, int(file.get_value("endless", "round", 0)))
 
-func best_run_score() -> int:
+func legacy_endless_score() -> int:
     return maxi(0, int(file.get_value("endless", "score", 0)))
 
-func record_endless(completed_round: int, cumulative_score: int) -> void:
-    file.set_value("endless", "round", maxi(best_round(), completed_round))
-    file.set_value("endless", "score", maxi(best_run_score(), cumulative_score))
+func best_delivered() -> int:
+    return maxi(0, int(file.get_value("endless_continuous", "delivered", 0)))
+
+func best_run_score() -> int:
+    return maxi(0, int(file.get_value("endless_continuous", "score", 0)))
+
+func record_endless(delivered: int, score: int) -> void:
+    var count := maxi(best_delivered(), delivered)
+    var points := maxi(best_run_score(), score)
+    if count == best_delivered() and points == best_run_score():
+        return
+    file.set_value("endless_continuous", "delivered", count)
+    file.set_value("endless_continuous", "score", points)
     file.save(path)

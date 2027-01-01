@@ -19,8 +19,9 @@ var progress_data := SaveGame.read_progress(campaign_path)
 var play_mode := "campaign"
 var challenge_book := ChallengeProgress.new()
 var challenge_seed := 0
-var challenge_round := 1
-var run_score := 0 # Completed endless rounds before the active one.
+var previous_delivered := 0
+var checkpoint_delivered := 0
+var checkpoint_seconds := 0.0
 var week_before := 0
 var lobby_day := -1
 var lesson_step := 0
@@ -84,6 +85,8 @@ func _layout() -> void:
     queue_redraw()
 
 func _show_screen(screen: String) -> void:
+    if screen in ["paused", "result"]:
+        _save_endless_record()
     mode = screen
     screen_age = 0.0
     buttons.clear()
@@ -98,8 +101,6 @@ func _show_screen(screen: String) -> void:
 
 func _start_level(number: int, retry := false) -> void:
     play_mode = "campaign"
-    challenge_round = 1
-    run_score = 0
     lesson_step = 0
     lesson_time = 0.0
     lesson_wrong = false
@@ -117,13 +118,18 @@ func _start_level(number: int, retry := false) -> void:
     else:
         _depart()
 
-func _start_challenge(kind: String, seed_value: int, stage := 1) -> void:
+func _start_challenge(kind: String, seed_value: int) -> void:
     if kind not in ["daily", "endless"]:
         return
     play_mode = kind
     challenge_seed = seed_value
-    challenge_round = maxi(1, stage) if kind == "endless" else 1
-    game.reset_challenge(LevelData.build_challenge(kind, challenge_seed, challenge_round))
+    if kind == "endless":
+        game.reset_endless(challenge_seed)
+        previous_delivered = challenge_book.best_delivered()
+        checkpoint_delivered = 0
+        checkpoint_seconds = 0.0
+    else:
+        game.reset_challenge(LevelData.build_challenge(kind, challenge_seed))
     board.reset()
     previous_best = challenge_book.daily_best(challenge_seed) if kind == "daily" else challenge_book.best_run_score()
     week_before = challenge_book.badges()
@@ -132,6 +138,12 @@ func _start_challenge(kind: String, seed_value: int, stage := 1) -> void:
     life_glow = 0.0
     ad_notice = ""
     _depart()
+
+func _save_endless_record() -> void:
+    if play_mode == "endless":
+        challenge_book.record_endless(game.delivered, game.score)
+        checkpoint_delivered = game.delivered
+        checkpoint_seconds = game.elapsed
 
 func _campaign_stat(event: String, seconds := 0.0) -> void:
     if play_mode == "campaign":
@@ -178,14 +190,14 @@ func _process(delta: float) -> void:
             active_seconds += minf(delta,0.15)
             ad_active_ms += minf(delta,0.15) * 1000.0
             game.advance(delta)
+            if play_mode == "endless" and (game.finished or game.delivered >= checkpoint_delivered + 3 or game.elapsed >= checkpoint_seconds + 10.0):
+                _save_endless_record() # Checkpoint at most every few arrivals, never per frame.
             _guide_first_switch()
             if game.finished:
                 result_delay = 0.65
                 if game.won:
                     if play_mode == "daily":
                         challenge_book.record_daily(challenge_seed, game.score)
-                    elif play_mode == "endless":
-                        challenge_book.record_endless(challenge_round, run_score + game.score)
                     else:
                         _campaign_stat("wins",active_seconds)
                         progress_data = SaveGame.record_result(progress_data, selected_level, game.score, game.stars(),campaign_path)
@@ -205,6 +217,8 @@ func _guide_first_switch() -> void:
                 board.guide = id
 
 func _notification(what: int) -> void:
+    if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_WM_CLOSE_REQUEST]:
+        _save_endless_record()
     if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED] and mode == "playing" and not game.finished:
         _show_screen("paused")
     if what == NOTIFICATION_WM_GO_BACK_REQUEST:
@@ -257,6 +271,8 @@ func _input(event: InputEvent) -> void:
 func _gui_input(event: InputEvent) -> void:
     if not (event is InputEventMouseButton or event is InputEventMouseMotion):
         return
+    if mode == "playing":
+        _sync_board_buttons()
     var p: Vector2 = event.position - origin
     var hit := ""
     for key in buttons:
@@ -356,7 +372,7 @@ func _execute(action: String) -> void:
     if mode == "playing" and game.finished:
         return
     if action in game.SWITCH_IDS:
-        if mode != "playing" or (board.guide != "" and board.guide != action):
+        if mode != "playing" or action not in game.active_switch_ids() or (board.guide != "" and board.guide != action):
             return
         game.toggle_switch(action)
         board.guide = ""
@@ -393,7 +409,6 @@ func _execute(action: String) -> void:
             _show_screen("challenges")
         "endless", "daily":
             if mode == "challenges":
-                run_score = 0
                 _start_challenge(action, ChallengeProgress.today() if action == "daily" else randi())
         "lesson_switch", "lesson_tunnel":
             if mode == "brief" and lesson_step == 0 and ((selected_level == 7 and action == "lesson_switch") or (selected_level == 9 and action == "lesson_tunnel")):
@@ -420,10 +435,7 @@ func _execute(action: String) -> void:
             elif mode == "paused":
                 _show_screen("playing")
             elif mode == "result" and game.won:
-                if play_mode == "endless":
-                    run_score += game.score
-                    _start_challenge("endless", challenge_seed, challenge_round + 1)
-                elif play_mode == "daily":
+                if play_mode == "daily":
                     _show_screen("challenges")
                 elif selected_level == LevelData.MAX_LEVELS:
                     _show_screen("challenges")
@@ -433,7 +445,6 @@ func _execute(action: String) -> void:
             elif mode == "result":
                 _retry()
             elif mode == "menu" and int(progress_data.completed) >= LevelData.MAX_LEVELS:
-                run_score = 0
                 var day := ChallengeProgress.today()
                 if challenge_book.daily_best(day) > 0:
                     _start_challenge("endless", randi())
@@ -444,6 +455,7 @@ func _execute(action: String) -> void:
         "back", "back_help":
             _back()
         "menu", "levels", "paused":
+            _save_endless_record()
             if mode == "result" and game.won and play_mode == "campaign":
                 selected_level = progress_data.unlocked
             elif mode == "paused" and action == "menu":
@@ -465,12 +477,8 @@ func _retry() -> void:
         _start_challenge("daily",challenge_seed)
         return
     if play_mode == "endless":
-        # A failed run cannot farm its final round; pause retry has no credit yet.
-        if mode == "result":
-            run_score = 0
-            _start_challenge("endless", randi())
-        else:
-            _start_challenge("endless", challenge_seed, challenge_round)
+        _save_endless_record()
+        _start_challenge("endless", challenge_seed)
         return
     var action := "restarts" if mode == "paused" else ("replays" if game.won else "retries")
     _campaign_stat(action,active_seconds if mode == "paused" else 0.0)
@@ -548,7 +556,7 @@ func _menu() -> void:
     if int(progress_data.completed) >= LevelData.MAX_LEVELS:
         var daily_done := challenge_book.daily_best(ChallengeProgress.today()) > 0
         label("Кампания пройдена   ·   %d / 60 ★" % _stars(),Vector2(360,923),32,INK,700,638)
-        _button("primary",1044,"Начать серию" if daily_done else "Сыграть смену дня","play",true)
+        _button("primary",1044,"Без конца" if daily_done else "Сыграть смену дня","play",true)
     else:
         label("Смена %02d   ·   %s" % [selected_level, LevelData.TITLES[selected_level-1]], Vector2(360,923), 32, INK, 700, 638)
         _button("primary",1044,"Начать смену","play",true)
@@ -576,8 +584,8 @@ func _challenges() -> void:
     label("Диспетчерский журнал",Vector2(64,203),30,MUTED,700,590,HORIZONTAL_ALIGNMENT_LEFT)
     _challenge_card("daily",286,BLUE,"clock","Смена дня",ChallengeProgress.date_label(day) + "   ·   новая смена в 00:00 UTC",
         "Твой рекорд: %d очк." % challenge_book.daily_best(day) if challenge_book.daily_best(day) else "Поставь первый рекорд сегодня")
-    _challenge_card("endless",548,GREEN,"train","Без конца","Новые маршруты и растущая сложность",
-        "Лучший этап: %d   ·   %d очк." % [challenge_book.best_round(),challenge_book.best_run_score()] if challenge_book.best_round() else "Сколько этапов проедешь подряд?")
+    _challenge_card("endless",548,GREEN,"train","Без конца","Одна непрерывная смена. Поток растёт.",
+        "Рекорды: %d поездов   ·   %d очк." % [challenge_book.best_delivered(),challenge_book.best_run_score()] if challenge_book.best_delivered() else "Сколько поездов успеешь доставить?")
     var stamps := mini(challenge_book.week_count(day),ChallengeProgress.WEEK_GOAL)
     label("Марка недели",Vector2(68,875),40,INK,800,590,HORIZONTAL_ALIGNMENT_LEFT)
     label("Сдай смену дня в любые три дня недели.",Vector2(68,942),28,INK,700,590,HORIZONTAL_ALIGNMENT_LEFT)
@@ -642,12 +650,13 @@ func _hud() -> void:
     if play_mode == "daily":
         header = "Дежурство %s   /   %s" % [ChallengeProgress.date_label(challenge_seed),game.config.district]
     elif play_mode == "endless":
-        header = "Без конца   /   %s" % game.config.district
+        var pace := game.difficulty_stage()
+        header = "Темп: %s   ·   %s" % ["спокойный" if pace <= 2 else ("нарастающий" if pace <= 5 else "пиковый"),_duration()]
     label(header,Vector2(44-spread,48),24,MUTED,700,510,HORIZONTAL_ALIGNMENT_LEFT)
-    label("Этап %d" % challenge_round if play_mode == "endless" else game.config.title,Vector2(42-spread,98),46,INK,800,522,HORIZONTAL_ALIGNMENT_LEFT)
+    label("Без конца" if play_mode == "endless" else game.config.title,Vector2(42-spread,98),46,INK,800,522,HORIZONTAL_ALIGNMENT_LEFT)
     icon("train", Vector2(65-spread,178))
-    label("%d / %d" % [game.delivered,game.wave.size()],Vector2(111-spread,177),30,INK,800,144,HORIZONTAL_ALIGNMENT_LEFT)
-    label("%d очк." % game.score,Vector2(360,177),30,INK,800)
+    label(str(game.delivered) if play_mode == "endless" else "%d / %d" % [game.delivered,game.wave.size()],Vector2(111-spread,177),30,INK,800,144,HORIZONTAL_ALIGNMENT_LEFT)
+    label("%d очк." % game.score,Vector2(360,177),30,INK,800,238 if play_mode == "endless" else 0)
     for i in range(game.lives):
         var p := Vector2(652+spread-43*i,178)
         if i < game.lives - game.mistakes:
@@ -658,15 +667,15 @@ func _hud() -> void:
             heart(p,16*beat,RED)
         else:
             heart(p,15,FAINT)
-    var step := (632.0 + spread * 2) / game.wave.size()
-    for i in range(game.wave.size()):
-        box(Rect2(44-spread+i*step,222,step-4,9), INK if i < game.processed else FAINT, 4)
-    for id in game.SWITCH_IDS:
-        if board.guide == "" or board.guide == id:
-            buttons[id] = Rect2(board.positions[id]-Vector2(62,62),Vector2(124,124))
+    if play_mode == "endless":
+        draw_line(Vector2(44-spread,221),Vector2(676+spread,221),FAINT,2)
+        label("Личный рекорд: %d очк." % maxi(game.score,challenge_book.best_run_score()),Vector2(360,244),25,MUTED,700,630)
+    else:
+        var step := (632.0 + spread * 2) / game.wave.size()
+        for i in range(game.wave.size()):
+            box(Rect2(44-spread+i*step,222,step-4,9), INK if i < game.processed else FAINT, 4)
+    _sync_board_buttons()
     var mail := game.pending_mail()
-    if mail >= 0:
-        buttons["stamp_" + str(mail)] = Rect2(Board.MAIL_POSITION-Vector2(62,62),Vector2(124,124))
     var hint: String = game.config.intro
     if game.finished and not game.won:
         hint = game.failure_reason
@@ -682,7 +691,9 @@ func _hud() -> void:
         hint = "Нажми на конверт за +150 очков!" if DisplayServer.is_touchscreen_available() else "Конверт или F  ·  +150 очков"
     elif game.charge_until > game.elapsed:
         hint = "За серию получено стоп-время!"
-    elif game.config.direct and game.processed == 0:
+    elif board.expansion_hint() != "":
+        hint = board.expansion_hint()
+    elif game.config.direct and not game.is_endless() and game.processed == 0:
         hint = "Боковые пути идут сразу к стрелкам 2 и 3."
     elif play_mode == "campaign" and selected_level in [3,5] and game.processed == 0:
         hint = "Из входа с кольцом скоро выйдет поезд."
@@ -721,14 +732,27 @@ func _hud() -> void:
         draw_arc(Vector2(410,1164),27,-PI/2,-PI/2 + TAU*game.hold_timer/RailGame.HOLD_TIME,64,PAPER,4,true)
     label("Стоп  %.1f с" % game.hold_timer if frozen else "Стоп-время  ×%d" % game.holds,Vector2(546,1163),28,color,800,212)
 
+func _sync_board_buttons() -> void:
+    # Click geometry follows the eased camera every frame, including a tap
+    # between game updates. Fixed junctions and locked paths have no hotspot.
+    for key in buttons.keys():
+        if key in game.SWITCH_IDS or str(key).begins_with("stamp_"):
+            buttons.erase(key)
+    for id in board.visible_switch_ids():
+        if board.guide == "" or board.guide == id:
+            buttons[id] = board.hit_rect(board.positions[id])
+    var mail := game.pending_mail()
+    if mail >= 0:
+        buttons["stamp_" + str(mail)] = board.hit_rect(Board.MAIL_POSITION)
+
 func _queue() -> void:
     var upcoming := game.next_target()
     if upcoming == "":
-        label("Все в пути",Vector2(174,1164),28,MUTED)
+        label("Новые поезда скоро" if game.is_endless() else "Все в пути",Vector2(174,1164),28,MUTED,700,315)
         return
     var side: String = LevelData.ENTRY_NAMES[game.wave[game.next_spawn].entry]
     label("%s   ·   %.1f с" % [side,game.next_arrival_in()],Vector2(49,1130),26,INK if game.warning_entry() != "" else MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
-    for i in range(mini(3, game.wave.size() - game.next_spawn)):
+    for i in range(mini(3, game.preview_count())):
         var train: Dictionary = game.wave[game.next_spawn+i]
         var p := Vector2(73+85*i,1196)
         destination_marks(game.preview(game.next_spawn+i),p,21 if i == 0 else 16)
@@ -771,6 +795,10 @@ func _help() -> void:
             label(lines[j],Vector2(156,p.y-22+44*j),28,INK,700,528,HORIZONTAL_ALIGNMENT_LEFT)
     _button("back_help",1160,"Понятно","back",true)
 
+func _duration() -> String:
+    var seconds := int(game.elapsed)
+    return "%02d:%02d" % [floori(seconds / 60.0),seconds % 60]
+
 func _summary() -> void:
     var paused := mode == "paused"
     if game.won:
@@ -782,14 +810,14 @@ func _summary() -> void:
     if play_mode == "daily":
         heading = "Смена дня   ·   %s" % ChallengeProgress.date_label(challenge_seed)
     elif play_mode == "endless":
-        heading = "Без конца   ·   Этап %d" % challenge_round
+        heading = "Без конца   ·   " + _duration()
     label(heading,Vector2(360,210),31,MUTED,700,628)
     var victory := "Все смены пройдены!" if selected_level == LevelData.MAX_LEVELS else "Смена пройдена!"
-    if play_mode == "endless":
-        victory = "Этап пройден!"
-    elif play_mode == "daily":
+    if play_mode == "daily":
         victory = "Дежурство сдано!"
     var title := "Пауза" if paused else (victory if game.won else "Рейс сорван")
+    if play_mode == "endless" and not paused:
+        title = "Смена завершена"
     label(title,Vector2(360,307),72,INK,800,650)
     if game.won:
         for i in range(3):
@@ -810,12 +838,18 @@ func _summary() -> void:
         label(_mistake_explanation() if _free_learning_chance() else "Ещё один шанс в этой смене",Vector2(360,504),26,INK,700,630)
     elif paused:
         var lines: PackedStringArray = game.config.lesson.split("\n")
+        if play_mode == "endless":
+            lines = PackedStringArray(["Веди поезда к своим станциям.", "Движение постепенно ускоряется."])
         for i in range(lines.size()):
             label(lines[i],Vector2(360,402+i*45),28,MUTED,700,640)
     else:
         label(game.failure_reason,Vector2(360,429),30,RED.darkened(0.15),700,635)
+        if play_mode == "endless" and (game.delivered > previous_delivered or game.score > previous_best):
+            label("Новый личный рекорд!",Vector2(360,504),28,GREEN.darkened(0.29),800,620)
     var rows := ["Доставлено", "Лучшая серия", "Очки"]
     var values := ["%d / %d" % [game.delivered,game.wave.size()], str(game.best_combo), str(game.score)]
+    if play_mode == "endless":
+        values[0] = str(game.delivered)
     if game.won:
         var time := clampf(screen_age/0.85,0,1)
         values[2] = str(roundi(game.score*(1.0-pow(1-time,3))))
@@ -831,8 +865,6 @@ func _summary() -> void:
                 reward = "Открыт значок недели!"
             else:
                 reward = "До марки недели: %d / %d дежурств" % [mini(challenge_book.week_count(challenge_seed),ChallengeProgress.WEEK_GOAL),ChallengeProgress.WEEK_GOAL]
-        elif play_mode == "endless":
-            reward = "В серии   ·   %d очков" % (run_score + game.score)
         else:
             var next_before := Depot.next_livery(prior_stars)
             if next_before != "" and depot.available(next_before, _stars()):
@@ -842,8 +874,8 @@ func _summary() -> void:
             elif game.mail_count:
                 reward = "Почта  ·  +%d очков" % (game.mail_count*150)
         label(reward,Vector2(360,504),24,INK,800,600)
-    if game.won and play_mode == "endless":
-        label("Личный рекорд   ·   этап %d" % challenge_book.best_round(),Vector2(360,816),28,GREEN.darkened(0.29),800,620)
+    if play_mode == "endless":
+        label("Рекорды: %d поездов   ·   %d очк." % [challenge_book.best_delivered(),challenge_book.best_run_score()],Vector2(360,816),28,GREEN.darkened(0.29),800,620)
     elif game.won and play_mode == "daily":
         var caption := "Новый рекорд дня!" if game.score > previous_best else "Рекорд дня   ·   %d" % challenge_book.daily_best(challenge_seed)
         label(caption,Vector2(360,816),28,GREEN.darkened(0.29),800,620)
@@ -865,17 +897,14 @@ func _summary() -> void:
             _button("revive",933,title_life,"play",true)
         else:
             label("Видео пока недоступно",Vector2(360,933),27,MUTED)
-        _button("primary",1052,"Новая серия" if play_mode == "endless" else "Ещё раз","retry",not _can_continue())
+        _button("primary",1052,"Ещё раз","retry",not _can_continue())
         _button("menu",1167,"В меню","back")
         return
     var next := "Дальше" if selected_level < LevelData.MAX_LEVELS else "К дежурствам"
-    if play_mode == "endless":
-        next = "Следующий этап"
-    elif play_mode == "daily":
+    if play_mode == "daily":
         next = "К дежурствам"
-    var retry_caption := "Новая серия" if play_mode == "endless" else "Ещё раз"
-    _button("primary",933,"Продолжить" if paused else (next if game.won else retry_caption),"play",true)
-    if paused or (game.won and play_mode != "endless"):
+    _button("primary",933,"Продолжить" if paused else (next if game.won else "Ещё раз"),"play",true)
+    if paused or game.won:
         _button("retry",1052,"Повторить смену" if play_mode == "daily" else "Заново","retry")
     elif not game.won and play_mode == "campaign":
         _button("levels",1052,"Все смены","grid")

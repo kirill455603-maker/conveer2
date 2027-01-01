@@ -34,6 +34,9 @@ jobs:
         run: |
           timeout 60s godot --headless --path . -s res://tests/test_game.gd
           timeout 180s godot --headless --path . -s res://tests/test_variation.gd
+          timeout 120s godot --headless --path . -s res://tests/test_endless.gd
+          timeout 60s godot --headless --path . -s res://tests/test_network_expansion.gd
+          timeout 60s godot --headless --path . -s res://tests/test_endless_layout.gd
           timeout 60s godot --headless --path . -s res://tests/test_ad_policy.gd
           timeout 60s godot --headless --path . -s res://tests/test_ad_bridge.gd
           timeout 60s godot --headless --path . -s res://tests/test_beginner_recovery.gd

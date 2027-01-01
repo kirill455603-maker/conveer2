@@ -12,13 +12,22 @@ var spread := 0.0
 var clock := 0.0
 var guide := ""
 var skin := "classic"
+## The map has its own camera. HUD, menus and simulation stay at scale 1.
+const CAMERA_PIVOT := Vector2(360,650)
+const ZOOM_STEP := 0.015
+var camera_target := 1.0
+var reveal_age := 10.0
+var reveal_nodes: Array[String] = []
+var prior_nodes: Array[String] = []
 const MAIL_POSITION := Vector2(360,435)
 
 func _init(model: RailGame) -> void:
     mouse_filter = Control.MOUSE_FILTER_IGNORE
+    pivot_offset = CAMERA_PIVOT
     game = model
     game.arrival.connect(_arrival)
     game.map_changed.connect(_remap)
+    game.network_expanded.connect(_on_network_expanded)
     reset()
 
 # Map normalized progress onto a wider diagram without changing simulation time.
@@ -39,6 +48,11 @@ func _remap() -> void:
     effects.clear()
 
 func reset() -> void:
+    camera_target = 1.0
+    scale = Vector2.ONE
+    reveal_age = 10.0
+    reveal_nodes.clear()
+    prior_nodes = _active_nodes()
     layout(spread)
     effects.clear()
     guide = ""
@@ -47,6 +61,58 @@ func reset() -> void:
         angles[id] = _direction(id)
         last_route[id] = game.outbound(id)
         ripples[id] = 1.0
+
+func visible_station_ids() -> Array[String]:
+    return game.active_station_ids()
+
+func visible_entry_ids() -> Array[String]:
+    return game.active_entry_ids()
+
+func visible_switch_ids() -> Array[String]:
+    return game.active_switch_ids()
+
+func visible_track_ids() -> Array[String]:
+    return game.active_track_ids()
+
+func _active_nodes() -> Array[String]:
+    var nodes := visible_station_ids()
+    nodes.append_array(visible_entry_ids())
+    nodes.append_array(visible_switch_ids())
+    return nodes
+
+func _on_network_expanded(stage: int) -> void:
+    if not game.is_endless():
+        return
+    var nodes := _active_nodes()
+    reveal_nodes.clear()
+    for id in nodes:
+        if id not in prior_nodes:
+            reveal_nodes.append(id)
+    prior_nodes = nodes
+    reveal_age = 0.0
+    # Retain legibility at 320px and room for entrance warning rings.
+    # Start at the campaign's safe scale and ease out 6% as the map fills.
+    camera_target = 1.0 - clampi(stage - 1,0,4) * ZOOM_STEP
+    queue_redraw()
+
+func project_point(local_point: Vector2) -> Vector2:
+    # Main's button coordinates omit its shared layout origin (board.position).
+    # Read the actual CanvasItem transform; never duplicate camera mathematics.
+    return get_transform() * local_point - position
+
+func hit_rect(center: Vector2, radius: float = 62.0) -> Rect2:
+    var projected := project_point(center)
+    var half := Vector2.ONE * radius * scale.x
+    return Rect2(projected - half, 2.0 * half)
+
+func expansion_hint() -> String:
+    if reveal_age >= 2.8 or not game.is_endless():
+        return ""
+    if "WEST" in reveal_nodes:
+        return "Открыт новый вход слева!"
+    if "EAST" in reveal_nodes:
+        return "Открыт новый вход справа!"
+    return "Открыта новая станция. Сверяй фигуры!"
 
 func _direction(id: String) -> float:
     return paths[game.outbound(id)].angle(0)
@@ -57,6 +123,10 @@ func _arrival(station: String, points: int) -> void:
 func update_board(dt: float) -> void:
     clock += dt
     swap_age += dt
+    reveal_age += dt
+    if game.is_endless() and not is_equal_approx(scale.x,camera_target):
+        var zoom := lerpf(scale.x,camera_target,1.0-exp(-dt*5.0))
+        scale = Vector2.ONE * (camera_target if absf(zoom-camera_target) < 0.0001 else zoom)
     for id in game.SWITCH_IDS:
         if last_route[id] != game.outbound(id):
             last_route[id] = game.outbound(id)
@@ -72,11 +142,15 @@ func update_board(dt: float) -> void:
 func _draw() -> void:
     if game.hold_timer > 0:
         _time_field()
-    for entry in game.config.entries:
+    var active_tracks := visible_track_ids()
+    var active_switches := visible_switch_ids()
+    for entry in visible_entry_ids():
         _entrance(entry)
     # Each terminal retains its identity when the points change.
     for source in game.routes:
         for target in game.routes[source]:
+            if target not in active_tracks:
+                continue
             var active: bool = game.outbound(source) == target
             var tint: Color = TINT.get(target, INK)
             var path = paths[target]
@@ -114,7 +188,7 @@ func _draw() -> void:
                 var normal := Vector2.from_angle(path.angle(path.length*f)).orthogonal()
                 stroke([p-normal*25,p+normal*25],INK,11)
                 stroke([p-normal*16,p+normal*16],PAPER,4)
-    for station in game.STATIONS:
+    for station in visible_station_ids():
         var p: Vector2 = positions[station]
         var scale_factor := 1.0
         for fx in effects:
@@ -132,6 +206,13 @@ func _draw() -> void:
     for i in range(3):
         var id: String = game.SWITCH_IDS[i]
         var p: Vector2 = positions[id]
+        if id not in active_switches:
+            # A fixed junction is part of the track, not a clickable switch.
+            for target in game.routes[id]:
+                if target in active_tracks:
+                    disk(p,11,INK)
+                    break
+            continue
         if ripples[id] < 1:
             var t: float = ripples[id]
             ring(p,44+30*t,Color(BLUE,1-t),6-4*t)
@@ -143,6 +224,12 @@ func _draw() -> void:
         disk(p, 36, Color.WHITE)
         arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
         label(str(i+1), p + Vector2(61 if id == "J3" else -61, 0), 25, MUTED, 800)
+    if reveal_age < 1.3:
+        var t := clampf(reveal_age/1.3,0.0,1.0)
+        for id in reveal_nodes:
+            var p: Vector2 = positions[id]
+            var radius := 43.0 if id in game.STATIONS else 49.0
+            ring(p,radius+16.0*t,Color(BLUE,0.65*(1.0-t)),4)
     for train in game.trains:
         _train(train)
     if game.pending_mail() >= 0:

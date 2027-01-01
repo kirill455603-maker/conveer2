@@ -1,6 +1,7 @@
 extends RefCounted
 ## Pure simulation; independent of the scene tree and rendering.
 signal map_changed
+signal network_expanded(stage: int)
 signal arrival(station: String, points: int)
 
 const HOLD_TIME := 2.4
@@ -10,6 +11,12 @@ const STATIONS = LevelData.STATIONS
 const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
 const WARNING_TIME := 1.6
 const MIN_GAP := 1.25
+const ENDLESS_LOOKAHEAD := 12
+const ENDLESS_MAX_STAGE := 8
+const ENDLESS_TRAINS_PER_STAGE := 12
+# Reveal each extension on the last departure of the previous network. The
+# next scheduled train is then >=WARNING_TIME away; no hidden targets in queue.
+const NETWORK_THRESHOLDS := [8, 16, 24, 40]
 
 # Incoming lines are keyed by origin. Outbound tracks are keyed by destination.
 var positions: Dictionary
@@ -40,6 +47,15 @@ var charge_until := 0.0
 var revived := false
 var fatal_id := -1
 var failure_reason: String = ""
+var fatal_target: String = ""
+# Only endless uses a rolling lookahead; live train ids remain absolute.
+var _wave_offset := 0
+var _network_stage := 1
+var _endless_rng := RandomNumberGenerator.new()
+var _endless_bag: Array[String] = []
+var _endless_last_target := ""
+var _endless_at := 0.0
+var _endless_crossings := {}
 
 func _build_tracks(order: Array) -> void:
     var layout: Array = LevelData.MAPS[config.map]
@@ -93,11 +109,18 @@ func reset(number: int) -> void:
 
 # Campaign and both challenge modes share one simulation, including safe timetable spacing.
 func reset_challenge(layout: Dictionary) -> void:
+    _wave_offset = 0
+    _network_stage = 1
+    _endless_bag.clear()
+    _endless_last_target = ""
+    _endless_at = 0.0
+    _endless_crossings.clear()
     config = layout.duplicate(true)
     level_number = config.number
     _build_tracks(config["order"])
     wave = config["wave"].duplicate(true)
-    _space_arrivals()
+    if not is_endless():
+        _space_arrivals()
     trains.clear()
     switches = {"J1": 0, "J2": 0, "J3": 0}
     if config.linked:
@@ -121,6 +144,142 @@ func reset_challenge(layout: Dictionary) -> void:
     revived = false
     fatal_id = -1
     failure_reason = ""
+    fatal_target = ""
+    if is_endless():
+        _endless_rng.seed = int(config.seed)
+        _refill_endless()
+
+func reset_endless(seed_value: int) -> void:
+    reset_challenge(LevelData.build_endless(seed_value))
+
+func is_endless() -> bool:
+    return config.get("continuous", false)
+
+func network_stage() -> int:
+    return _network_stage if is_endless() else NETWORK_THRESHOLDS.size()+1
+
+func active_station_ids() -> Array[String]:
+    var result: Array[String] = []
+    if not is_endless():
+        return STATIONS.duplicate()
+    result.assign(config.order.slice(0, mini(4, _network_stage + 1)))
+    return result
+
+func active_entry_ids() -> Array[String]:
+    var result: Array[String] = []
+    if not is_endless():
+        result.assign(config.entries.keys())
+    else:
+        result.assign(["SPAWN"])
+        if _network_stage >= 4:
+            result.append("WEST")
+        if _network_stage >= 5:
+            result.append("EAST")
+    return result
+
+func active_switch_ids() -> Array[String]:
+    if not is_endless() or _network_stage >= 3:
+        return SWITCH_IDS.duplicate()
+    var result: Array[String] = ["J2"]
+    if _network_stage >= 2:
+        result.push_front("J1")
+    return result
+
+# Path keys include the rail leaving a fixed junction, even if its second
+# exit and the corresponding interactive switch are still hidden.
+func active_track_ids() -> Array[String]:
+    if not is_endless():
+        var result: Array[String] = []
+        result.assign(tracks.keys())
+        return result
+    var result := active_entry_ids()
+    result.append("J2")
+    if _network_stage >= 2:
+        result.append("J3")
+    result.append_array(active_station_ids())
+    return result
+
+func preview_count() -> int:
+    return wave.size() - next_spawn
+
+func spawned_count() -> int:
+    return _wave_offset + next_spawn
+
+func _endless_stage(ordinal: int) -> int:
+    @warning_ignore("integer_division")
+    return mini(ENDLESS_MAX_STAGE, 1 + maxi(0, ordinal) / ENDLESS_TRAINS_PER_STAGE)
+
+func difficulty_stage() -> int:
+    return _endless_stage(spawned_count()-1) if is_endless() else 1
+
+# Preserve departure/decision spacing across the whole run, including at the
+# station end of an edge: two trains of different speeds must not catch up.
+func _append_endless() -> void:
+    var ordinal := _wave_offset + wave.size()
+    var stage := _endless_stage(ordinal)
+    if _endless_bag.is_empty():
+        _endless_bag = active_station_ids()
+    var pick := _endless_rng.randi_range(0, _endless_bag.size()-1)
+    if _endless_bag[pick] == _endless_last_target and _endless_bag.size() > 1:
+        pick = (pick + 1) % _endless_bag.size()
+    var target := _endless_bag.pop_at(pick) as String
+    _endless_last_target = target
+    var kind := "local"
+    if stage >= 2 and ordinal % (6 if stage < 5 else 4) == 2:
+        kind = "express"
+    elif stage >= 3 and ordinal % 5 == 1:
+        kind = "cargo"
+    var speed := 154.0 + (stage - 1) * 7.0
+    if kind == "express":
+        speed += 43.0
+    elif kind == "cargo":
+        speed -= 25.0
+    var branch := "J2" if target in routes.J2 else "J3"
+    var dual := stage >= 4 and ordinal % 4 == 0
+    var entry := "SPAWN"
+    if not dual and ordinal % (4 if stage == 1 else 3) != 0:
+        var side := "WEST" if branch == "J2" else "EAST"
+        if side in active_entry_ids():
+            entry = side
+    var travel: float = tracks[entry].length / speed
+    var timings := {"entry_"+entry: 0.0}
+    if entry == "SPAWN":
+        timings.J1 = travel
+        travel += tracks[branch].length / speed
+    timings[branch] = travel
+    timings[target] = travel + tracks[target].length / speed
+    var interval := 3.8 - 0.23 * (stage - 1)
+    var departure := 1.1 if ordinal == 0 else _endless_at + interval
+    for node in timings:
+        if _endless_crossings.has(node):
+            departure = maxf(departure, float(_endless_crossings[node]) + MIN_GAP - float(timings[node]))
+    _endless_at = departure
+    for node in timings:
+        _endless_crossings[node] = departure + float(timings[node])
+    wave.append({
+        "at": departure, "target": target, "speed": speed, "kind": kind,
+        "transfer": dual, "entry": entry, "mail": stage >= 5 and ordinal % 5 == 3
+    })
+
+func _refill_endless() -> void:
+    # Compact consumed entries rather than accumulating play-history forever.
+    # No active train relies on the wave index; endless cannot revive a dead run.
+    if next_spawn > 0:
+        _wave_offset += next_spawn
+        wave = wave.slice(next_spawn)
+        next_spawn = 0
+    var previous_stage := _network_stage
+    while _network_stage <= NETWORK_THRESHOLDS.size() and _wave_offset >= NETWORK_THRESHOLDS[_network_stage-1]:
+        _network_stage += 1
+        _endless_bag.clear()
+    # Do not generate any train into an unrevealed network. The previous
+    # timetable can shorten near the extension; its next departure never vanishes.
+    while wave.size() < ENDLESS_LOOKAHEAD:
+        if _network_stage <= NETWORK_THRESHOLDS.size() and _wave_offset + wave.size() >= NETWORK_THRESHOLDS[_network_stage-1]:
+            break
+        _append_endless()
+    if _network_stage != previous_stage:
+        network_expanded.emit(_network_stage)
 
 # Protect decision time at each physical fork, accounting for the actual
 # approach, speed, bypasses, linked points and second-half platform swap.
@@ -152,7 +311,7 @@ func warning_entry() -> String:
     return wave[next_spawn].entry
 
 func toggle_switch(id: String) -> void:
-    if finished or not switches.has(id):
+    if finished or not switches.has(id) or (is_endless() and id not in active_switch_ids()):
         return
     switches[id] = 1 - int(switches[id])
     if config.linked and id != "J1":
@@ -202,7 +361,7 @@ func use_hold() -> bool:
     return true
 
 func can_revive() -> bool:
-    return finished and not won and not revived and fatal_id >= 0 and mistakes == lives
+    return not is_endless() and finished and not won and not revived and fatal_id >= 0 and mistakes == lives
 
 func revive() -> bool:
     if not can_revive():
@@ -260,7 +419,7 @@ func advance(delta: float) -> void:
     while next_spawn < wave.size() and float(wave[next_spawn]["at"]) <= elapsed:
         var spec: Dictionary = wave[next_spawn]
         trains.append({
-            "id": next_spawn,
+            "id": spawned_count(),
             "at": float(spec.at),
             "from": spec.entry,
             "to": config.entries[spec.entry],
@@ -271,6 +430,8 @@ func advance(delta: float) -> void:
             "transfer": spec.transfer, "mail": spec.mail, "stamped": spec.get("stamped",false)
         })
         next_spawn += 1
+    if is_endless() and next_spawn > 0:
+        _refill_endless()
     var remaining_trains: Array[Dictionary] = []
     for i in range(trains.size()):
         var train := trains[i]
@@ -289,7 +450,7 @@ func advance(delta: float) -> void:
             order.reverse()
             _build_tracks(order)
             map_changed.emit()
-    if not finished and next_spawn == wave.size() and trains.is_empty():
+    if not is_endless() and not finished and next_spawn == wave.size() and trains.is_empty():
         finished = true
         won = mistakes < lives
 
@@ -326,6 +487,7 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 combo = 0
                 if mistakes >= lives:
                     fatal_id = train.id
+                    fatal_target = train.target
                     _fail("Поезд прибыл не на свою станцию.")
             return false
         train["from"] = arrived

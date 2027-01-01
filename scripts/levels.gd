@@ -97,6 +97,22 @@ static func build_challenge(mode: String, seed_value: int, round_number: int = 1
     cfg.title = "Смена дня" if mode == "daily" else "Раунд %d" % stage
     return cfg
 
+# One readably routed map for a complete endless attempt. Later traffic adds new
+# train types, not new platform topology while a train is already on the tracks.
+static func build_endless(seed_value: int) -> Dictionary:
+    var layout := _assemble(8, posmod(seed_value, MAPS.size()), _station_order(posmod(seed_value, 24)), 0, 6)
+    layout.mode = "endless"
+    layout.seed = seed_value
+    layout.continuous = true
+    layout.title = "Без конца"
+    layout.intro = "Сверяй фигуры поездов и станций."
+    layout.spring = false
+    layout.reserve = true
+    layout.holds = 2
+    layout.lives = 3
+    layout.wave.clear()
+    return layout
+
 static func _assemble(level: int, map_index: int, order: Array[String], wave_seed: int, count_override := 0) -> Dictionary:
     var pair := (level - 1) >> 1
     var district := floori((level - 1) / 5.0)

@@ -118,7 +118,7 @@ func _capture() -> void:
     if ui.play_mode != "endless":
         _fail("Endless challenge must start from the Dailies menu")
         return
-    _caption("Бесконечный режим · Новые маршруты")
+    _caption("Без конца · Непрерывный поток поездов")
     await _route_for(6.7)
     _caption("")
     await _wait(0.4)
