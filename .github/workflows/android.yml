@@ -15,6 +15,7 @@ jobs:
   checks-and-apk:
     name: Godot tests and Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     container:
       image: barichello/godot-ci:4.8
     steps:
@@ -22,7 +23,7 @@ jobs:
       - name: Import project in Godot 4.8
         run: godot --headless --path . --editor --import --quit
       - name: Deterministic gameplay tests
-        run: godot --headless --path . -s res://tests/test_game.gd
+        run: timeout 60s godot --headless --path . -s res://tests/test_game.gd
       - name: Build unsigned-for-release Android debug APK
         run: |
           mkdir -p build

@@ -7,7 +7,7 @@ var checks: int = 0
 var failures: int = 0
 
 func _initialize() -> void:
-    call_deferred("_run_tests")
+    _run_tests()
 
 func check(expression: bool, label: String) -> void:
     checks += 1
