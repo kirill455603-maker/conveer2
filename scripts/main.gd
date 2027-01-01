@@ -6,11 +6,27 @@ const Atlas = preload("res://scripts/atlas.gd")
 const Board = preload("res://scripts/board.gd")
 const Effects = preload("res://scripts/effects.gd")
 const Ads = preload("res://scripts/ads.gd")
+const AdPolicy = preload("res://scripts/ad_policy.gd")
 const Depot = preload("res://scripts/depot.gd")
 const PlayStats = preload("res://scripts/play_stats.gd")
+const ChallengeProgress = preload("res://scripts/challenge_progress.gd")
 const REFERENCE := Vector2(720, 1280)
 
-var progress_data := SaveGame.read_progress()
+var campaign_path := SaveGame.SAVE_PATH
+var progress_data := SaveGame.read_progress(campaign_path)
+# Screen (mode) and activity (play_mode) are distinct. A daily never becomes
+# campaign shift N just because its timetable borrows that shift's rules.
+var play_mode := "campaign"
+var challenge_book := ChallengeProgress.new()
+var challenge_seed := 0
+var challenge_round := 1
+var run_score := 0 # Completed endless rounds before the active one.
+var week_before := 0
+var lobby_day := -1
+var lesson_step := 0
+var lesson_time := 0.0
+var lesson_wrong := false
+var depot_page := 0
 var selected_level: int = progress_data.unlocked
 var game := RailGame.new(selected_level)
 var board := Board.new(game)
@@ -18,6 +34,10 @@ var atlas := Atlas.new()
 var audio := Effects.new()
 var depot := Depot.new()
 var ads := Ads.new()
+var ad_policy := AdPolicy.new()
+var ad_active_ms := 0.0
+var attempt_id := 0
+var last_wrong_station := ""
 var pending_action := ""
 var ad_notice := ""
 var screen_age := 0.0
@@ -44,6 +64,7 @@ func _ready() -> void:
     add_child(ads)
     ads.changed.connect(queue_redraw)
     ads.closed.connect(_ad_closed)
+    ads.interstitial_shown.connect(_confirm_interstitial)
     depot.changed.connect(_depot_changed)
     depot.connect_android()
     _depot_changed()
@@ -76,6 +97,12 @@ func _show_screen(screen: String) -> void:
     queue_redraw()
 
 func _start_level(number: int, retry := false) -> void:
+    play_mode = "campaign"
+    challenge_round = 1
+    run_score = 0
+    lesson_step = 0
+    lesson_time = 0.0
+    lesson_wrong = false
     selected_level = clampi(number, 1, progress_data.unlocked)
     game.reset(selected_level)
     board.reset()
@@ -90,22 +117,53 @@ func _start_level(number: int, retry := false) -> void:
     else:
         _depart()
 
+func _start_challenge(kind: String, seed_value: int, stage := 1) -> void:
+    if kind not in ["daily", "endless"]:
+        return
+    play_mode = kind
+    challenge_seed = seed_value
+    challenge_round = maxi(1, stage) if kind == "endless" else 1
+    game.reset_challenge(LevelData.build_challenge(kind, challenge_seed, challenge_round))
+    board.reset()
+    previous_best = challenge_book.daily_best(challenge_seed) if kind == "daily" else challenge_book.best_run_score()
+    week_before = challenge_book.badges()
+    tutorial_done = true
+    result_delay = 0.0
+    life_glow = 0.0
+    ad_notice = ""
+    _depart()
+
+func _campaign_stat(event: String, seconds := 0.0) -> void:
+    if play_mode == "campaign":
+        stats.record(selected_level,event,seconds)
+
 func _depart() -> void:
+    attempt_id += 1
+    last_wrong_station = ""
     board.skin = depot.current(_stars())
     active_seconds = 0
-    stats.record(selected_level,"starts")
+    _campaign_stat("starts")
     _show_screen("playing")
 
-func _arrival(_station: String, points: int) -> void:
+func _arrival(station: String, points: int) -> void:
+    if points == 0:
+        last_wrong_station = station
     audio.cue("bell" if points else "buzz")
 
 func _process(delta: float) -> void:
     clock += delta
     screen_age += delta
+    if mode == "brief" and selected_level == 7 and lesson_step == 1:
+        lesson_time += delta
+        if lesson_time >= 0.8:
+            lesson_step = 2
+        queue_redraw()
     if mode == "result" and screen_age < 2.5:
         queue_redraw()
     if depot.busy:
         depot.poll_timeout()
+    if mode == "challenges" and int(screen_age) != int(screen_age-delta) and ChallengeProgress.today() != lobby_day:
+        queue_redraw() # A lobby left open at midnight never earns a mark.
     if mode == "menu":
         atlas.time = clock
         atlas.queue_redraw()
@@ -118,13 +176,19 @@ func _process(delta: float) -> void:
         elif board.guide.is_empty():
             life_glow = maxf(0.0, life_glow-delta)
             active_seconds += minf(delta,0.15)
+            ad_active_ms += minf(delta,0.15) * 1000.0
             game.advance(delta)
             _guide_first_switch()
             if game.finished:
                 result_delay = 0.65
                 if game.won:
-                    stats.record(selected_level,"wins",active_seconds)
-                    progress_data = SaveGame.record_result(progress_data, selected_level, game.score, game.stars())
+                    if play_mode == "daily":
+                        challenge_book.record_daily(challenge_seed, game.score)
+                    elif play_mode == "endless":
+                        challenge_book.record_endless(challenge_round, run_score + game.score)
+                    else:
+                        _campaign_stat("wins",active_seconds)
+                        progress_data = SaveGame.record_result(progress_data, selected_level, game.score, game.stars(),campaign_path)
                 elif game.mistakes < game.lives:
                     audio.cue("buzz")
         board.update_board(delta)
@@ -162,6 +226,11 @@ func _back() -> void:
             _show_screen(help_from)
         "result":
             _act("menu")
+        "fleet":
+            _show_screen("depot")
+        "challenges":
+            play_mode = "campaign"
+            _show_screen("menu")
         _:
             _show_screen("menu")
 
@@ -169,6 +238,12 @@ func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         if event.keycode == KEY_ESCAPE:
             _back()
+        elif mode == "brief" and selected_level in [7,9] and lesson_step < 2:
+            if event.keycode in [KEY_ENTER, KEY_SPACE] and lesson_step == 0:
+                _act("lesson_switch" if selected_level == 7 else "lesson_tunnel")
+            elif selected_level == 9 and lesson_step == 1 and event.keycode in [KEY_1,KEY_2]:
+                var correct: bool = _tunnel_choices()[event.keycode - KEY_1] == str(game.wave[0].target)
+                _act("lesson_correct" if correct else "lesson_wrong")
         elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result", "brief"]:
             _act("primary")
         elif mode == "playing":
@@ -203,13 +278,27 @@ func _depot_changed() -> void:
     ads.allow_ads((depot.provider == null or depot.verified) and not depot.owns(Depot.REMOVE_ADS))
     queue_redraw()
 
+func _free_learning_chance() -> bool:
+    return play_mode == "campaign" and selected_level == 1 and progress_data.completed == 0 and game.can_revive()
+
 func _can_continue() -> bool:
-    return game.can_revive() and (depot.owns(Depot.REMOVE_ADS) or ads.available(Ads.VIDEO))
+    return game.can_revive() and (_free_learning_chance() or depot.owns(Depot.REMOVE_ADS) or ads.available(Ads.VIDEO))
+
+func _mistake_explanation() -> String:
+    var names := {"RED":"круг", "BLUE":"квадрат", "GREEN":"ромб", "YELLOW":"треугольник"}
+    if game.fatal_id < 0 or game.fatal_id >= game.wave.size() or not names.has(last_wrong_station):
+        return "Ещё один шанс в этой смене"
+    var target: String = game.wave[game.fatal_id].target
+    return "%s вместо %s. Проверь стрелки!" % [names[last_wrong_station].capitalize(), names.get(target,"нужной станции")]
+
+func _confirm_interstitial() -> void:
+    if pending_action == "primary":
+        ad_policy.confirm_shown(attempt_id, int(ad_active_ms))
 
 func _continue_shift() -> void:
     if not game.revive():
         return
-    stats.record(selected_level,"revivals")
+    _campaign_stat("revivals")
     board.effects.clear()
     life_glow = RailGame.HOLD_TIME
     ad_notice = ""
@@ -223,7 +312,7 @@ func _ad_closed(rewarded: bool) -> void:
         return
     if action == "revive":
         if rewarded:
-            stats.record(selected_level,"video_rewards")
+            _campaign_stat("video_rewards")
             _continue_shift()
         else:
             ad_notice = "Просмотр не подтверждён. Жизнь не добавлена."
@@ -232,14 +321,19 @@ func _ad_closed(rewarded: bool) -> void:
         _execute(action)
 
 func _act(action: String) -> void:
+    if action.begins_with("practice_"):
+        action = "lesson_" + action.trim_prefix("practice_")
     if pending_action != "":
         return
     if mode == "result":
         if action == "revive":
-            if depot.owns(Depot.REMOVE_ADS):
+            if _free_learning_chance():
+                _campaign_stat("training_recoveries")
+                _continue_shift()
+            elif depot.owns(Depot.REMOVE_ADS):
                 _continue_shift()
             elif _can_continue():
-                stats.record(selected_level,"video_requests")
+                _campaign_stat("video_requests")
                 pending_action = action
                 if not ads.present(Ads.VIDEO):
                     _ad_closed(false)
@@ -248,12 +342,14 @@ func _act(action: String) -> void:
         if not action in ["primary","retry","levels","menu"]:
             return
         if not game.won:
-            stats.record(selected_level,"losses",active_seconds)
-        pending_action = action
-        if ads.present(Ads.BREAK):
-            queue_redraw()
-            return
-        pending_action = ""
+            _campaign_stat("losses",active_seconds)
+        var advance: bool = action == "primary" and game.won and selected_level < LevelData.MAX_LEVELS
+        if ad_policy.on_result(attempt_id, play_mode == "campaign", selected_level, game.won, previous_best == 0, advance, int(ad_active_ms), depot.owns(Depot.REMOVE_ADS)):
+            pending_action = action
+            if ads.present(Ads.BREAK):
+                queue_redraw()
+                return
+            pending_action = ""
     _execute(action)
 
 func _execute(action: String) -> void:
@@ -282,9 +378,33 @@ func _execute(action: String) -> void:
     match action:
         "depot":
             _show_screen("depot")
-        "classic", "amber", "polar":
-            if mode == "depot":
+        "fleet":
+            depot_page = 1 if _stars() >= 24 else 0
+            _show_screen("fleet")
+        "fleet_prev", "fleet_next":
+            if mode == "fleet":
+                depot_page = 0 if action == "fleet_prev" else 1
+                queue_redraw()
+        "classic", "amber", "jade", "cobalt", "sunset", "comet", "polar":
+            if mode in ["depot", "fleet"]:
                 depot.select(action,_stars())
+        "challenges":
+            play_mode = "campaign"
+            _show_screen("challenges")
+        "endless", "daily":
+            if mode == "challenges":
+                run_score = 0
+                _start_challenge(action, ChallengeProgress.today() if action == "daily" else randi())
+        "lesson_switch", "lesson_tunnel":
+            if mode == "brief" and lesson_step == 0 and ((selected_level == 7 and action == "lesson_switch") or (selected_level == 9 and action == "lesson_tunnel")):
+                lesson_step = 1
+                queue_redraw()
+        "lesson_correct", "lesson_wrong":
+            if mode == "brief" and selected_level == 9 and lesson_step == 1:
+                lesson_wrong = action == "lesson_wrong"
+                if not lesson_wrong:
+                    lesson_step = 2
+                queue_redraw()
         "restore":
             depot.restore()
         "buy":
@@ -295,26 +415,41 @@ func _execute(action: String) -> void:
                 depot.buy(Depot.REMOVE_ADS)
         "primary":
             if mode == "brief":
-                _depart()
+                if selected_level not in [7,9] or lesson_step == 2:
+                    _depart()
             elif mode == "paused":
                 _show_screen("playing")
             elif mode == "result" and game.won:
-                if selected_level == LevelData.MAX_LEVELS:
-                    _show_screen("levels")
+                if play_mode == "endless":
+                    run_score += game.score
+                    _start_challenge("endless", challenge_seed, challenge_round + 1)
+                elif play_mode == "daily":
+                    _show_screen("challenges")
+                elif selected_level == LevelData.MAX_LEVELS:
+                    _show_screen("challenges")
                 else:
-                    stats.record(selected_level,"continues")
+                    _campaign_stat("continues")
                     _start_level(selected_level + 1)
             elif mode == "result":
                 _retry()
+            elif mode == "menu" and int(progress_data.completed) >= LevelData.MAX_LEVELS:
+                run_score = 0
+                var day := ChallengeProgress.today()
+                if challenge_book.daily_best(day) > 0:
+                    _start_challenge("endless", randi())
+                else:
+                    _start_challenge("daily", day)
             else:
                 _start_level(selected_level)
         "back", "back_help":
             _back()
         "menu", "levels", "paused":
-            if mode == "result" and game.won:
+            if mode == "result" and game.won and play_mode == "campaign":
                 selected_level = progress_data.unlocked
             elif mode == "paused" and action == "menu":
-                stats.record(selected_level,"exits",active_seconds)
+                _campaign_stat("exits",active_seconds)
+            if action in ["menu", "levels"]:
+                play_mode = "campaign"
             _show_screen(action)
         "retry":
             _retry()
@@ -326,8 +461,19 @@ func _execute(action: String) -> void:
                 _start_level(action.to_int())
 
 func _retry() -> void:
+    if play_mode == "daily":
+        _start_challenge("daily",challenge_seed)
+        return
+    if play_mode == "endless":
+        # A failed run cannot farm its final round; pause retry has no credit yet.
+        if mode == "result":
+            run_score = 0
+            _start_challenge("endless", randi())
+        else:
+            _start_challenge("endless", challenge_seed, challenge_round)
+        return
     var action := "restarts" if mode == "paused" else ("replays" if game.won else "retries")
-    stats.record(selected_level,action,active_seconds if mode == "paused" else 0.0)
+    _campaign_stat(action,active_seconds if mode == "paused" else 0.0)
     _start_level(selected_level,true)
 
 func _stars() -> int:
@@ -351,6 +497,10 @@ func _draw() -> void:
             _brief()
         "depot":
             _depot()
+        "fleet":
+            _fleet()
+        "challenges":
+            _challenges()
         "playing":
             _hud()
         "help":
@@ -395,9 +545,62 @@ func _menu() -> void:
     var w := face(800).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,94).x
     label(title, Vector2(345,205),94,INK,800)
     label("!", Vector2(359+w/2,205),94,RED,800)
-    label("Смена %02d   ·   %s" % [selected_level, LevelData.TITLES[selected_level-1]], Vector2(360,923), 32, INK, 700, 638)
-    _button("primary",1044,"Начать смену","play",true)
-    _button("levels",1172,"Все смены","grid")
+    if int(progress_data.completed) >= LevelData.MAX_LEVELS:
+        var daily_done := challenge_book.daily_best(ChallengeProgress.today()) > 0
+        label("Кампания пройдена   ·   %d / 60 ★" % _stars(),Vector2(360,923),32,INK,700,638)
+        _button("primary",1044,"Начать серию" if daily_done else "Сыграть смену дня","play",true)
+    else:
+        label("Смена %02d   ·   %s" % [selected_level, LevelData.TITLES[selected_level-1]], Vector2(360,923), 32, INK, 700, 638)
+        _button("primary",1044,"Начать смену","play",true)
+    _split_button("levels",Rect2(56,1120,287,100),"Все смены","grid")
+    _split_button("challenges",Rect2(377,1120,287,100),"Дежурства","clock")
+
+func _split_button(key: String, rect: Rect2, title: String, symbol: String) -> void:
+    buttons[key] = rect
+    box(rect,FAINT if hover == key else PAPER,48,FAINT,3)
+    var center := rect.get_center()
+    icon(symbol,Vector2(rect.position.x+54,center.y))
+    label(title,center+Vector2(22,0),30,INK,800,rect.size.x - 100)
+
+func _reward_caption(stars: int) -> String:
+    var key := Depot.next_livery(stars)
+    if key == "":
+        return "Вся звёздная коллекция открыта"
+    return "До «%s»: ещё %d ★" % [Depot.FREE[key].title, int(Depot.FREE[key].stars) - stars]
+
+func _challenges() -> void:
+    _round_button("back",Vector2(76,80),"back")
+    label("Дежурства",Vector2(355,80),50,INK,800)
+    var day := ChallengeProgress.today()
+    lobby_day = day
+    label("Диспетчерский журнал",Vector2(64,203),30,MUTED,700,590,HORIZONTAL_ALIGNMENT_LEFT)
+    _challenge_card("daily",286,BLUE,"clock","Смена дня",ChallengeProgress.date_label(day) + "   ·   новая смена в 00:00 UTC",
+        "Твой рекорд: %d очк." % challenge_book.daily_best(day) if challenge_book.daily_best(day) else "Поставь первый рекорд сегодня")
+    _challenge_card("endless",548,GREEN,"train","Без конца","Новые маршруты и растущая сложность",
+        "Лучший этап: %d   ·   %d очк." % [challenge_book.best_round(),challenge_book.best_run_score()] if challenge_book.best_round() else "Сколько этапов проедешь подряд?")
+    var stamps := mini(challenge_book.week_count(day),ChallengeProgress.WEEK_GOAL)
+    label("Марка недели",Vector2(68,875),40,INK,800,590,HORIZONTAL_ALIGNMENT_LEFT)
+    label("Сдай смену дня в любые три дня недели.",Vector2(68,942),28,INK,700,590,HORIZONTAL_ALIGNMENT_LEFT)
+    for i in range(ChallengeProgress.WEEK_GOAL):
+        var pos := Vector2(102+i*94,1045)
+        disk(pos,31,GREEN.darkened(0.27) if i < stamps else FAINT)
+        if i < stamps:
+            shape("star",pos,16,PAPER)
+        else:
+            ring(pos,22,PAPER,2)
+    label("В коллекции: %d" % challenge_book.badges(),Vector2(654,1045),27,MUTED,700,320,HORIZONTAL_ALIGNMENT_RIGHT)
+    label("Пропуски не отнимают полученные марки.",Vector2(360,1167),25,MUTED,700,635)
+
+func _challenge_card(key: String, y: int, accent: Color, glyph: String, title: String, subtitle: String, record: String) -> void:
+    var rect := Rect2(52,y,616,217)
+    buttons[key] = rect
+    box(rect,FAINT if hover == key else PAPER,36,FAINT,4)
+    disk(Vector2(111,y+64),32,accent.darkened(0.24))
+    icon(glyph,Vector2(111,y+64),PAPER)
+    label(title,Vector2(167,y+62),43,INK,800,388,HORIZONTAL_ALIGNMENT_LEFT)
+    arrow(Vector2(609,y+63),Vector2.RIGHT,17,accent.darkened(0.25),5)
+    label(subtitle,Vector2(88,y+130),27,MUTED,700,541,HORIZONTAL_ALIGNMENT_LEFT)
+    label(record,Vector2(88,y+177),27,accent.darkened(0.34),800,541,HORIZONTAL_ALIGNMENT_LEFT)
 
 func _levels() -> void:
     _round_button("back",Vector2(76,80),"back")
@@ -435,8 +638,13 @@ func _hud() -> void:
     draw_set_transform(origin - Vector2(0,headroom))
     _round_button("paused",Vector2(638+spread,80),"pause")
     buttons.paused.position.y -= headroom
-    label("Смена %02d   /   %s" % [selected_level,game.config.district],Vector2(44-spread,48),24,MUTED,700,510,HORIZONTAL_ALIGNMENT_LEFT)
-    label(game.config.title,Vector2(42-spread,98),46,INK,800,522,HORIZONTAL_ALIGNMENT_LEFT)
+    var header := "Смена %02d   /   %s" % [selected_level,game.config.district]
+    if play_mode == "daily":
+        header = "Дежурство %s   /   %s" % [ChallengeProgress.date_label(challenge_seed),game.config.district]
+    elif play_mode == "endless":
+        header = "Без конца   /   %s" % game.config.district
+    label(header,Vector2(44-spread,48),24,MUTED,700,510,HORIZONTAL_ALIGNMENT_LEFT)
+    label("Этап %d" % challenge_round if play_mode == "endless" else game.config.title,Vector2(42-spread,98),46,INK,800,522,HORIZONTAL_ALIGNMENT_LEFT)
     icon("train", Vector2(65-spread,178))
     label("%d / %d" % [game.delivered,game.wave.size()],Vector2(111-spread,177),30,INK,800,144,HORIZONTAL_ALIGNMENT_LEFT)
     label("%d очк." % game.score,Vector2(360,177),30,INK,800)
@@ -476,15 +684,15 @@ func _hud() -> void:
         hint = "За серию получено стоп-время!"
     elif game.config.direct and game.processed == 0:
         hint = "Боковые пути идут сразу к стрелкам 2 и 3."
-    elif selected_level in [3,5] and game.processed == 0:
+    elif play_mode == "campaign" and selected_level in [3,5] and game.processed == 0:
         hint = "Из входа с кольцом скоро выйдет поезд."
-    elif selected_level == 1 and game.next_spawn <= 1:
+    elif play_mode == "campaign" and selected_level == 1 and game.next_spawn <= 1:
         hint = "Первый поезд едет к кругу. Путь уже открыт."
         if game.switches.J1 != 0 or game.switches.J2 != 0:
             hint = "К кругу ведут стрелки 1 и 2 влево."
-    elif selected_level == 1 and game.processed == 0:
+    elif play_mode == "campaign" and selected_level == 1 and game.processed == 0:
         hint = "К квадрату поверни стрелку 1 вправо."
-    elif selected_level == 2 and game.processed < 3:
+    elif play_mode == "campaign" and selected_level == 2 and game.processed < 3:
         hint = game.config.intro
     elif game.processed > 0:
         if game.combo == 0:
@@ -570,8 +778,17 @@ func _summary() -> void:
     _brand()
     if paused:
         _utility()
-    label("Смена %02d   ·   %s" % [selected_level,game.config.title],Vector2(360,210),31,MUTED,700,628)
+    var heading := "Смена %02d   ·   %s" % [selected_level,game.config.title]
+    if play_mode == "daily":
+        heading = "Смена дня   ·   %s" % ChallengeProgress.date_label(challenge_seed)
+    elif play_mode == "endless":
+        heading = "Без конца   ·   Этап %d" % challenge_round
+    label(heading,Vector2(360,210),31,MUTED,700,628)
     var victory := "Все смены пройдены!" if selected_level == LevelData.MAX_LEVELS else "Смена пройдена!"
+    if play_mode == "endless":
+        victory = "Этап пройден!"
+    elif play_mode == "daily":
+        victory = "Дежурство сдано!"
     var title := "Пауза" if paused else (victory if game.won else "Рейс сорван")
     label(title,Vector2(360,307),72,INK,800,650)
     if game.won:
@@ -590,7 +807,7 @@ func _summary() -> void:
         var beat := 1.0+0.12*pow(sin(minf(screen_age,2.4)*PI/0.8),6)
         heart(Vector2(360,417),50*beat,RED)
         label("+1",Vector2(360,412),34,PAPER,800)
-        label("Ещё один шанс в этой смене",Vector2(360,504),26,INK,700,630)
+        label(_mistake_explanation() if _free_learning_chance() else "Ещё один шанс в этой смене",Vector2(360,504),26,INK,700,630)
     elif paused:
         var lines: PackedStringArray = game.config.lesson.split("\n")
         for i in range(lines.size()):
@@ -607,13 +824,30 @@ func _summary() -> void:
         label(rows[i],Vector2(103,y),31,INK,700,335,HORIZONTAL_ALIGNMENT_LEFT)
         label(values[i],Vector2(617,y),34,INK,800,170,HORIZONTAL_ALIGNMENT_RIGHT)
         draw_line(Vector2(103,y+41),Vector2(617,y+41),FAINT,2)
-    if game.won and prior_stars < Depot.GOAL:
-        var stars := _stars()
-        var reward := "В депо открыт «Янтарь»!" if stars >= Depot.GOAL else "«Янтарь» в депо  ·  %d из %d звёзд" % [stars,Depot.GOAL]
+    if game.won:
+        var reward := ""
+        if play_mode == "daily":
+            if challenge_book.badges() > week_before:
+                reward = "Открыт значок недели!"
+            else:
+                reward = "До марки недели: %d / %d дежурств" % [mini(challenge_book.week_count(challenge_seed),ChallengeProgress.WEEK_GOAL),ChallengeProgress.WEEK_GOAL]
+        elif play_mode == "endless":
+            reward = "В серии   ·   %d очков" % (run_score + game.score)
+        else:
+            var next_before := Depot.next_livery(prior_stars)
+            if next_before != "" and depot.available(next_before, _stars()):
+                reward = "В депо открыт «%s»!" % Depot.FREE[next_before].title
+            elif Depot.next_livery(_stars()) != "":
+                reward = _reward_caption(_stars())
+            elif game.mail_count:
+                reward = "Почта  ·  +%d очков" % (game.mail_count*150)
         label(reward,Vector2(360,504),24,INK,800,600)
-    elif game.won and game.mail_count:
-        label("Почта  ·  +%d очков" % (game.mail_count*150),Vector2(360,504),24,INK,800)
-    if game.won and selected_level % 2 == 0 and selected_level < LevelData.MAX_LEVELS:
+    if game.won and play_mode == "endless":
+        label("Личный рекорд   ·   этап %d" % challenge_book.best_round(),Vector2(360,816),28,GREEN.darkened(0.29),800,620)
+    elif game.won and play_mode == "daily":
+        var caption := "Новый рекорд дня!" if game.score > previous_best else "Рекорд дня   ·   %d" % challenge_book.daily_best(challenge_seed)
+        label(caption,Vector2(360,816),28,GREEN.darkened(0.29),800,620)
+    elif game.won and selected_level % 2 == 0 and selected_level < LevelData.MAX_LEVELS:
         label("Дальше  ·  " + LevelData.TITLES[selected_level],Vector2(360,816),28,BLUE.darkened(0.18),800,620)
     elif game.won and game.score > previous_best:
         label("Новый рекорд!",Vector2(360,816),28,GREEN.darkened(0.29),800)
@@ -627,18 +861,23 @@ func _summary() -> void:
     # Keep retry in the same place if a video loads while the player is tapping.
     if not paused and game.can_revive() and (ads.units.has(Ads.VIDEO) or _can_continue()):
         if _can_continue():
-            var title_life := "Получить жизнь" if depot.owns(Depot.REMOVE_ADS) else "+1 жизнь за видео"
+            var title_life := "Бесплатный шанс" if _free_learning_chance() else ("Получить жизнь" if depot.owns(Depot.REMOVE_ADS) else "+1 жизнь за видео")
             _button("revive",933,title_life,"play",true)
         else:
             label("Видео пока недоступно",Vector2(360,933),27,MUTED)
-        _button("primary",1052,"Ещё раз","retry",not _can_continue())
+        _button("primary",1052,"Новая серия" if play_mode == "endless" else "Ещё раз","retry",not _can_continue())
         _button("menu",1167,"В меню","back")
         return
-    var next := "Дальше" if selected_level < LevelData.MAX_LEVELS else "Все смены"
-    _button("primary",933,"Продолжить" if paused else (next if game.won else "Ещё раз"),"play",true)
-    if paused or game.won:
-        _button("retry",1052,"Заново","retry")
-    else:
+    var next := "Дальше" if selected_level < LevelData.MAX_LEVELS else "К дежурствам"
+    if play_mode == "endless":
+        next = "Следующий этап"
+    elif play_mode == "daily":
+        next = "К дежурствам"
+    var retry_caption := "Новая серия" if play_mode == "endless" else "Ещё раз"
+    _button("primary",933,"Продолжить" if paused else (next if game.won else retry_caption),"play",true)
+    if paused or (game.won and play_mode != "endless"):
+        _button("retry",1052,"Повторить смену" if play_mode == "daily" else "Заново","retry")
+    elif not game.won and play_mode == "campaign":
         _button("levels",1052,"Все смены","grid")
     _button("menu",1167,"В меню","back")
 
@@ -649,13 +888,83 @@ func _brief() -> void:
     label(game.config.title,Vector2(360,312),60,INK,800,651)
     var center := Vector2(360,566)
     box(Rect2(68,418,584,296),WATER.lerp(PAPER,0.52),50)
-    _diagram(center)
+    if selected_level in [7,9]:
+        _practice_lesson(center)
+    else:
+        _diagram(center)
     var lines: PackedStringArray = game.config.lesson.split("\n")
     for i in range(lines.size()):
         label(lines[i],Vector2(360,814+i*54),32,INK,700,650)
-    if selected_level in [3,5]:
+    if selected_level == 3:
+        label("Станции сменили места. Смотри на фигуры.",Vector2(360,941),26,MUTED,700,650)
+    elif selected_level == 5:
         label("Следи за кольцом у входа на линию.",Vector2(360,941),26,MUTED,700,650)
-    _button("primary",1070,"Поехали","play",true)
+    if selected_level not in [7,9] or lesson_step == 2:
+        _button("primary",1070,"Поехали","play",true)
+    elif selected_level == 7 and lesson_step == 0:
+        _button("lesson_switch",1070,"Перевести стрелку","play",true)
+    elif selected_level == 9 and lesson_step == 0:
+        _button("lesson_tunnel",1070,"В тоннель","play",true)
+
+func _practice_lesson(p: Vector2) -> void:
+    if selected_level == 7:
+        var open_right := lesson_step == 1 and lesson_time < 0.48
+        var left := p+Vector2(-150,-78)
+        var right := p+Vector2(150,-78)
+        stroke([p+Vector2(0,100),p,left],MUTED if open_right else INK,10)
+        stroke([p,right],INK if open_right else MUTED,10)
+        disk(p,36,PAPER)
+        ring(p,36,BLUE,5)
+        arrow(p,Vector2(1 if open_right else -1,-1).normalized(),17,INK,6)
+        var t := clampf(lesson_time/0.8,0.0,1.0)
+        var car := p+Vector2(0,82)
+        if lesson_step == 1:
+            car = car.lerp(p,t/0.5) if t < 0.5 else p.lerp(right,(t-0.5)/0.5)
+        elif lesson_step == 2:
+            car = right
+        disk(car,20,BLUE)
+        shape("square",car,9,PAPER)
+        if lesson_step == 0:
+            buttons.practice_switch = Rect2(p-Vector2(60,60),Vector2(120,120))
+        elif lesson_step == 2:
+            label("Стрелка сама вернулась влево.",Vector2(360,941),28,GREEN.darkened(0.35),800,630)
+        return
+    var target: String = game.wave[0].target
+    if lesson_step == 0:
+        stroke([p+Vector2(-196,10),p+Vector2(155,10)],INK,10)
+        disk(p-Vector2(105,0),64,INK)
+        destination_marks([target],p-Vector2(105,0),33)
+        box(Rect2(p+Vector2(48,-45),Vector2(126,100)),MUTED,38)
+        label("?",p+Vector2(112,3),52,PAPER,800)
+        buttons.practice_tunnel = Rect2(90,434,540,267)
+    elif lesson_step == 1:
+        label("Какой знак у поезда?",p-Vector2(0,75),32,INK,800)
+        var places := _tunnel_choices()
+        for j in range(2):
+            var q := p+Vector2(-104+208*j,28)
+            disk(q,55,PAPER)
+            ring(q,54,INK,3)
+            destination_marks([places[j]],q,31)
+            if not DisplayServer.is_touchscreen_available():
+                label(str(j+1),q+Vector2(68,45),21,MUTED,700)
+            buttons["lesson_correct" if places[j] == target else "lesson_wrong"] = Rect2(q-Vector2(70,68),Vector2(140,136))
+        if lesson_wrong:
+            label("Другой знак. Попробуй ещё раз.",Vector2(360,941),27,MUTED,700,650)
+    else:
+        disk(p,59,PAPER)
+        destination_marks([target],p,35)
+        label("Верно! В тоннеле держи знак в памяти.",Vector2(360,941),28,GREEN.darkened(0.35),800,630)
+
+func _tunnel_choices() -> Array[String]:
+    var target: String = game.wave[0].target
+    var other := "RED" if target != "RED" else "GREEN"
+    var both: Array[String] = [target, other]
+    if game.STATIONS.find(target) % 2 == 0:
+        both.reverse()
+    return both
+
+func _transfer_lesson_marks() -> Array:
+    return game.preview(0)
 
 func _diagram(p: Vector2) -> void:
     match selected_level:
@@ -687,8 +996,11 @@ func _diagram(p: Vector2) -> void:
                 elif selected_level == 9 and i > 0:
                     label("?",q,78,PAPER,800)
                 elif selected_level == 15 and i < 0:
-                    destination_marks(["RED"],q-Vector2(31,0),24)
-                    destination_marks(["BLUE"],q+Vector2(31,0),24)
+                    var pair := _transfer_lesson_marks()
+                    destination_marks([pair[0]],q-Vector2(31,0),24)
+                    destination_marks([pair[1]],q+Vector2(31,0),24)
+                elif selected_level == 15:
+                    destination_marks([game.wave[0].target],q,35)
                 else:
                     destination_marks(["BLUE"],q,35)
             arrow(p,Vector2.RIGHT,27,BLUE,9)
@@ -715,33 +1027,39 @@ func _depot() -> void:
     var store := depot.provider != null
     label("Выбери оформление поездов",Vector2(360,180 if store else 212),34,INK,800,630)
     label("Скорость и очки не изменятся",Vector2(360,227 if store else 265),26,MUTED)
-    var keys := ["classic","amber"]
+    var active := depot.current(stars)
+    var title: String = "Полярный" if active == "polar" else Depot.FREE[active].title
+    var shelf_y := 373 if store else 483
+    var shelf := Rect2(54,shelf_y-109,612,218)
+    buttons.fleet = shelf
+    box(shelf,WATER.lerp(PAPER,0.52),36,BLUE,4)
+    draw_set_transform(origin+Vector2(160,shelf_y-17),0,Vector2.ONE*1.72)
+    carriage(RED,"local",active)
+    destination_marks(["RED"],Vector2(-8,0),11)
+    draw_set_transform(origin)
+    label("Коллекция поездов",Vector2(269,shelf_y-62),35,INK,800,345,HORIZONTAL_ALIGNMENT_LEFT)
+    label("Выбран: " + title,Vector2(269,shelf_y-5),26,MUTED,700,347,HORIZONTAL_ALIGNMENT_LEFT)
+    label(_reward_caption(stars),Vector2(360,shelf_y+65),27,INK,800,548)
+    arrow(Vector2(620,shelf_y-4),Vector2.RIGHT,15,BLUE.darkened(0.2),5)
     if depot.provider != null:
-        keys.append("polar")
-    for i in range(keys.size()):
-        var key: String = keys[i]
-        var active := key == depot.current(stars)
-        var y := 352+i*188 if store else 433+i*218
-        var rect := Rect2(54,y-88,612,176)
-        var can_select := depot.available(key,stars)
-        var caption := "Выбрано" if active else "Выбрать"
-        if can_select:
-            buttons[key] = rect
-        elif key == "amber":
-            caption = "Собери звёзды  %d / %d" % [stars,Depot.GOAL]
+        var y := 645
+        var availability := depot.available("polar",stars)
+        var skin_rect := Rect2(54,y-88,612,176)
+        var skin_caption := "Выбрано" if active == "polar" else "Выбрать"
+        if availability:
+            buttons.polar = skin_rect
         elif depot.price(Depot.PRODUCT) != "" and not depot.busy:
-            caption = "Купить за " + depot.price(Depot.PRODUCT)
-            buttons.buy = rect
+            skin_caption = "Купить за " + depot.price(Depot.PRODUCT)
+            buttons.buy = skin_rect
         else:
-            caption = "RuStore"
-        box(rect,WATER.lerp(PAPER,0.52) if active else PAPER,36,BLUE if active else FAINT,4)
+            skin_caption = "RuStore"
+        box(skin_rect,WATER.lerp(PAPER,0.52) if active == "polar" else PAPER,36,BLUE if active == "polar" else FAINT,4)
         draw_set_transform(origin+Vector2(172,y),0,Vector2.ONE*1.78)
-        carriage(RED,"local",key)
+        carriage(RED,"local","polar")
         destination_marks(["RED"],Vector2(-8,0),11)
         draw_set_transform(origin)
-        label(["Классика","Янтарь","Полярный"][i],Vector2(284,y-29),34,INK,800,346,HORIZONTAL_ALIGNMENT_LEFT)
-        label(caption,Vector2(284,y+30),26,MUTED,700,352,HORIZONTAL_ALIGNMENT_LEFT)
-    if depot.provider != null:
+        label("Полярный",Vector2(284,y-29),34,INK,800,346,HORIZONTAL_ALIGNMENT_LEFT)
+        label(skin_caption,Vector2(284,y+30),26,MUTED,700,352,HORIZONTAL_ALIGNMENT_LEFT)
         if not ads.units.is_empty() or depot.owns(Depot.REMOVE_ADS):
             var rect := Rect2(54,836,612,168)
             var bought := depot.owns(Depot.REMOVE_ADS)
@@ -759,6 +1077,35 @@ func _depot() -> void:
             _button("restore",1140,"Проверить покупки","retry")
     else:
         _button("levels",1010,"Все смены","grid",true)
+
+func _fleet() -> void:
+    var stars := _stars()
+    _round_button("back",Vector2(76,80),"back")
+    label("Коллекция поездов",Vector2(388,80),44,INK,800,475)
+    label(_reward_caption(stars),Vector2(360,200),34,INK,800,623)
+    shape("star",Vector2(245,268),18,YELLOW)
+    label("%d из 60 звёзд" % stars,Vector2(392,268),28,MUTED,700,284)
+    var keys := Depot.FREE.keys()
+    for i in range(3):
+        var key: String = keys[depot_page * 3 + i]
+        var item: Dictionary = Depot.FREE[key]
+        var active := key == depot.current(stars)
+        var available := depot.available(key,stars)
+        var y := 425 + i*199
+        var rect := Rect2(54,y-84,612,167)
+        if available:
+            buttons[key] = rect
+        box(rect,WATER.lerp(PAPER,0.52) if active else PAPER,35,BLUE if active else FAINT,4)
+        draw_set_transform(origin+Vector2(162,y),0,Vector2.ONE*1.65)
+        carriage(RED,"local",key)
+        destination_marks(["RED"],Vector2(-8,0),11)
+        draw_set_transform(origin)
+        label(item.title,Vector2(278,y-27),36,INK,800,355,HORIZONTAL_ALIGNMENT_LEFT)
+        var caption := ("Выбрано" if active else "Выбрать") if available else "Откроется за %d ★" % item.stars
+        label(caption,Vector2(278,y+31),27,MUTED,700,355,HORIZONTAL_ALIGNMENT_LEFT)
+    _split_button("fleet_next" if depot_page == 0 else "fleet_prev",Rect2(131,1002,458,101),
+        "Далее  ·  2 / 2" if depot_page == 0 else "Назад  ·  1 / 2","grid")
+    label("Оформления не меняют скорость и очки.",Vector2(360,1180),26,MUTED,700,640)
 
 # Two small fountains at the platform edges, clear of the result and controls.
 func _confetti() -> void:

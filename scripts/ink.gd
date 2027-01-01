@@ -137,6 +137,18 @@ func carriage(tint: Color, kind: String, skin: String) -> void:
     elif skin == "polar":
         trim = Color("#51efd7")
         shell = Color("#292353")
+    elif skin == "jade":
+        trim = Color("#abe4b7")
+        shell = Color("#184c3a")
+    elif skin == "cobalt":
+        trim = Color("#cce8ff")
+        shell = Color("#163f78")
+    elif skin == "sunset":
+        trim = Color("#ffd5a1")
+        shell = Color("#713452")
+    elif skin == "comet":
+        trim = Color("#ffdf77")
+        shell = Color("#302244")
     if kind == "express":
         for y in [-9, 0, 9]:
             stroke([Vector2(-45,y),Vector2(-69 if y == 0 else -59,y)], tint, 4)
@@ -155,6 +167,23 @@ func carriage(tint: Color, kind: String, skin: String) -> void:
     elif skin == "amber":
         for y in [-14,14]:
             stroke([Vector2(-22,y),Vector2(13,y)],trim,3)
+
+    elif skin == "jade":
+        # Art stays on the boiler's rim, away from the destination sign.
+        for x in [-23, 1, 21]:
+            shape("diamond",Vector2(x,-17),5,trim)
+            shape("diamond",Vector2(x,17),5,trim)
+    elif skin == "cobalt":
+        for x in [-26, -16, 5, 15]:
+            stroke([Vector2(x,-18), Vector2(x+7,-12)],trim,4)
+            stroke([Vector2(x,18), Vector2(x+7,12)],trim,4)
+    elif skin == "sunset":
+        for y in [-16,16]:
+            stroke([Vector2(-28,y),Vector2(-13,y*0.68),Vector2(3,y),Vector2(19,y*0.68)],trim,3.5)
+    elif skin == "comet":
+        for y in [-16,16]:
+            stroke([Vector2(-31,y),Vector2(-9,y)],trim,3)
+            shape("star",Vector2(9,y),7,trim)
 
 func destination_marks(stops: Array, p: Vector2, radius: float) -> void:
     if stops.is_empty():

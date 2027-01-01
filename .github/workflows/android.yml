@@ -31,7 +31,14 @@ jobs:
       - name: Import project in Godot 4.8
         run: godot --headless --path . --editor --import --quit
       - name: Deterministic gameplay tests
-        run: timeout 60s godot --headless --path . -s res://tests/test_game.gd
+        run: |
+          timeout 60s godot --headless --path . -s res://tests/test_game.gd
+          timeout 180s godot --headless --path . -s res://tests/test_variation.gd
+          timeout 60s godot --headless --path . -s res://tests/test_ad_policy.gd
+          timeout 60s godot --headless --path . -s res://tests/test_ad_bridge.gd
+          timeout 60s godot --headless --path . -s res://tests/test_beginner_recovery.gd
+          timeout 60s godot --headless --path . -s res://tests/test_retention.gd
+          timeout 60s godot --headless --path . -s res://tests/test_retention_flow.gd
       - name: Build Android debug APK
         run: |
           mkdir -p build

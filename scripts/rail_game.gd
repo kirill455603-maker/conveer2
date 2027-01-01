@@ -89,8 +89,12 @@ func _init(number: int = 1) -> void:
     reset(number)
 
 func reset(number: int) -> void:
-    level_number = clampi(number, 1, LevelData.MAX_LEVELS)
-    config = LevelData.build(level_number)
+    reset_challenge(LevelData.build(number))
+
+# Campaign and both challenge modes share one simulation, including safe timetable spacing.
+func reset_challenge(layout: Dictionary) -> void:
+    config = layout.duplicate(true)
+    level_number = config.number
     _build_tracks(config["order"])
     wave = config["wave"].duplicate(true)
     _space_arrivals()
