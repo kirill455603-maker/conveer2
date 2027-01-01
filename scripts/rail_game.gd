@@ -1,33 +1,23 @@
 extends RefCounted
 ## Pure simulation; independent of the scene tree and rendering.
+signal arrival(station: String, points: int)
+
+const HOLD_TIME := 2.4
 const LevelData = preload("res://scripts/levels.gd")
-const STATIONS: Array[String] = ["RED", "YELLOW", "BLUE", "GREEN"]
-const POSITIONS: Dictionary = {
-    "SPAWN": Vector2(104, 575),
-    "J1": Vector2(262, 575),
-    "U": Vector2(370, 438),
-    "D": Vector2(370, 711),
-    "J2": Vector2(462, 438),
-    "J3": Vector2(462, 711),
-    "RED": Vector2(619, 378),
-    "YELLOW": Vector2(619, 505),
-    "BLUE": Vector2(619, 644),
-    "GREEN": Vector2(619, 775)
+const Route = preload("res://scripts/route.gd")
+const STATIONS = LevelData.STATIONS
+const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
+const JUNCTIONS := {
+    "SPAWN": Vector2(360, 975),
+    "J1": Vector2(360, 785),
+    "J2": Vector2(180, 535),
+    "J3": Vector2(540, 535)
 }
-const ROUTES: Dictionary = {
-    "SPAWN": ["J1"],
-    "J1": ["U", "D"],
-    "U": ["J2"],
-    "D": ["J3"],
-    "J2": ["RED", "YELLOW"],
-    "J3": ["BLUE", "GREEN"]
-}
-const COLORS: Dictionary = {
-    "RED": Color("#ff697a"),
-    "YELLOW": Color("#ffcb61"),
-    "BLUE": Color("#5dc8ff"),
-    "GREEN": Color("#6fe3ad")
-}
+
+# Edges are keyed by destination since each node has a single parent.
+var positions: Dictionary
+var routes: Dictionary
+var tracks: Dictionary
 
 var level_number: int = 1
 var config: Dictionary = {}
@@ -47,9 +37,34 @@ var holds: int = 0
 var lives: int = 1
 var finished: bool = false
 var won: bool = false
-var message: String = ""
 var failure_reason: String = ""
-var _next_train_id: int = 0
+
+func _build_tracks(order: Array) -> void:
+    positions = JUNCTIONS.duplicate()
+    routes = {"SPAWN": ["J1"], "J1": ["J2", "J3"], "J2": order.slice(0, 2), "J3": order.slice(2)}
+    for i in range(order.size()):
+        positions[order[i]] = Vector2(90 + i * 180, 330)
+    tracks = make_paths(positions)
+
+func make_paths(nodes: Dictionary) -> Dictionary:
+    var paths := {"J1": Route.new([nodes.SPAWN, nodes.J1])}
+    for id in SWITCH_IDS:
+        var a: Vector2 = nodes[id]
+        for target in routes[id]:
+            var b: Vector2 = nodes[target]
+            var dx := absf(b.x - a.x)
+            var dy := a.y - b.y
+            if dx > dy + 8:
+                var diagonal := Vector2(signf(b.x - a.x), -1) * dy * 0.5
+                paths[target] = Route.new([a, a + diagonal, b - diagonal, b])
+            elif dy > dx + 8:
+                paths[target] = Route.new([a, Vector2(b.x, a.y - dx), b])
+            else:
+                paths[target] = Route.new([a, b])
+    return paths
+
+func outbound(id: String) -> String:
+    return routes[id][switches.get(id, 0)]
 
 func _init(number: int = 1) -> void:
     reset(number)
@@ -57,6 +72,7 @@ func _init(number: int = 1) -> void:
 func reset(number: int) -> void:
     level_number = clampi(number, 1, LevelData.MAX_LEVELS)
     config = LevelData.build(level_number)
+    _build_tracks(config["order"])
     wave = config["wave"].duplicate(true)
     trains.clear()
     switches = {"J1": 0, "J2": 0, "J3": 0}
@@ -73,9 +89,7 @@ func reset(number: int) -> void:
     lives = int(config["lives"])
     finished = false
     won = false
-    message = str(config["intro"])
     failure_reason = ""
-    _next_train_id = 0
 
 func toggle_switch(id: String) -> void:
     if finished or not switches.has(id):
@@ -86,8 +100,7 @@ func use_hold() -> bool:
     if finished or holds <= 0 or hold_timer > 0.0:
         return false
     holds -= 1
-    hold_timer = 2.4
-    message = "Время остановлено — настрой маршрут!"
+    hold_timer = HOLD_TIME
     return true
 
 func advance(delta: float) -> void:
@@ -95,13 +108,17 @@ func advance(delta: float) -> void:
         return
     var dt: float = clampf(delta, 0.0, 0.15)
     if hold_timer > 0.0:
-        hold_timer = maxf(hold_timer - dt, 0.0)
-        return
+        var frozen := minf(hold_timer, dt)
+        hold_timer -= frozen
+        dt -= frozen
+        if dt <= 0.0:
+            return
     elapsed += dt
     while next_spawn < wave.size() and float(wave[next_spawn]["at"]) <= elapsed:
         var spec: Dictionary = wave[next_spawn]
         trains.append({
-            "id": _next_train_id,
+            "id": next_spawn,
+            "at": float(spec.at),
             "from": "SPAWN",
             "to": "J1",
             "progress": 0.0,
@@ -109,11 +126,11 @@ func advance(delta: float) -> void:
             "speed": float(spec["speed"]),
             "kind": str(spec["kind"])
         })
-        _next_train_id += 1
         next_spawn += 1
     var remaining_trains: Array[Dictionary] = []
     for train in trains:
-        if _move_train(train, dt):
+        var since_spawn := elapsed - float(train.get("at", 0.0))
+        if _move_train(train, minf(dt, since_spawn)):
             remaining_trains.append(train)
         if finished:
             break
@@ -123,16 +140,13 @@ func advance(delta: float) -> void:
     if not finished and next_spawn == wave.size() and trains.is_empty():
         finished = true
         won = mistakes < lives
-        message = "Маршруты выполнены!" if won else "Попробуй ещё раз."
 
 func _move_train(train: Dictionary, dt: float) -> bool:
     var distance_left: float = float(train["speed"]) * dt
     for _iteration in range(8):
         if distance_left <= 0.0:
             return true
-        var start: Vector2 = POSITIONS[str(train["from"])]
-        var destination: Vector2 = POSITIONS[str(train["to"])]
-        var length: float = start.distance_to(destination)
+        var length: float = tracks[train["to"]].length
         var remaining: float = length * (1.0 - float(train["progress"]))
         if distance_left < remaining:
             train["progress"] = float(train["progress"]) + distance_left / length
@@ -145,19 +159,18 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 delivered += 1
                 combo += 1
                 best_combo = maxi(best_combo, combo)
-                score += 100 + mini(combo * 20, 200)
-                message = "Верный маршрут! +%d" % (100 + mini(combo * 20, 200))
+                var earned := 100 + mini(combo * 20, 200)
+                score += earned
+                arrival.emit(arrived, earned)
             else:
                 mistakes += 1
+                arrival.emit(arrived, 0)
                 combo = 0
-                message = "Не та станция! Осталось ошибок: %d" % maxi(lives - mistakes, 0)
                 if mistakes >= lives:
-                    _fail("Слишком много поездов не на своих станциях.")
+                    _fail("Поезд прибыл не на свою станцию.")
             return false
-        var choices: Array = ROUTES[arrived]
-        var choice: int = int(switches.get(arrived, 0))
         train["from"] = arrived
-        train["to"] = str(choices[choice])
+        train["to"] = outbound(arrived)
         train["progress"] = 0.0
     return true
 
@@ -166,26 +179,20 @@ func _check_collisions() -> void:
         for j in range(i + 1, trains.size()):
             var a: Dictionary = trains[i]
             var b: Dictionary = trains[j]
-            if str(a["from"]) == str(b["from"]) and str(a["to"]) == str(b["to"]):
-                if train_position(a).distance_to(train_position(b)) < 43.0:
-                    _fail("Столкновение! Следи за быстрыми и грузовыми поездами.")
+            # Also catch a rear-end collision spanning a junction.
+            if a.to == b.to or a.to == b.from or b.to == a.from:
+                if train_position(a).distance_to(train_position(b)) < 60.0:
+                    _fail("Столкновение! Следи за скоростью составов.")
                     return
 
 func _fail(reason: String) -> void:
     finished = true
     won = false
     failure_reason = reason
-    message = reason
 
 func train_position(train: Dictionary) -> Vector2:
-    var start: Vector2 = POSITIONS[str(train["from"])]
-    var destination: Vector2 = POSITIONS[str(train["to"])]
-    return start.lerp(destination, float(train["progress"]))
-
-func train_rotation(train: Dictionary) -> float:
-    var start: Vector2 = POSITIONS[str(train["from"])]
-    var destination: Vector2 = POSITIONS[str(train["to"])]
-    return (destination - start).angle()
+    var path: Route = tracks[train.to]
+    return path.at(path.length * train.progress)
 
 func next_target() -> String:
     if next_spawn >= wave.size():
