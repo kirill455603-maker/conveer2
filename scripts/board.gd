@@ -74,6 +74,42 @@ func visible_switch_ids() -> Array[String]:
 func visible_track_ids() -> Array[String]:
     return game.active_track_ids()
 
+# Visible paint runs follow routing decisions, not the precomputed graph's
+# internal vertices. An unopened fork inherits its single terminal's color
+# along both segments; only a real two-way switch splits them into separate
+# tracks. The inactive single branch stays continuous and distinguishable by
+# its narrower stroke and absence of the selected-route chevron.
+func visible_track_runs() -> Array[Dictionary]:
+    var runs: Array[Dictionary] = []
+    var active_tracks := visible_track_ids()
+    var active_switches := visible_switch_ids()
+    for source in game.routes:
+        # A fixed junction reached by a previous outbound path is already
+        # included in that path's run. The first entry, SPAWN, has its own paint.
+        if source not in active_switches and source in active_tracks:
+            continue
+        for target in game.routes[source]:
+            if target not in active_tracks:
+                continue
+            var segments: Array[String] = [target]
+            var points: PackedVector2Array = paths[target].points.duplicate()
+            var end: String = target
+            while end in game.routes and end not in active_switches:
+                var exits: Array = game.routes[end].filter(func(id): return id in active_tracks)
+                if exits.size() != 1:
+                    break
+                end = exits[0]
+                segments.append(end)
+                points.append_array(paths[end].points.slice(1))
+            var continuous := segments.size() > 1
+            var active: bool = game.outbound(source) == target
+            var tint: Color = TINT.get(end, INK)
+            runs.append({"source": source, "segments": segments, "points": points,
+                "active": active, "tint": tint,
+                "color": tint if active or continuous else tint.lerp(PAPER, 0.54),
+                "width": 18 if active else 13, "gap": not active and not continuous})
+    return runs
+
 func _active_nodes() -> Array[String]:
     var nodes := visible_station_ids()
     nodes.append_array(visible_entry_ids())
@@ -142,32 +178,25 @@ func update_board(dt: float) -> void:
 func _draw() -> void:
     if game.hold_timer > 0:
         _time_field()
-    var active_tracks := visible_track_ids()
-    var active_switches := visible_switch_ids()
     for entry in visible_entry_ids():
         _entrance(entry)
     # Each terminal retains its identity when the points change.
-    for source in game.routes:
-        for target in game.routes[source]:
-            if target not in active_tracks:
-                continue
-            var active: bool = game.outbound(source) == target
-            var tint: Color = TINT.get(target, INK)
-            var path = paths[target]
-            var base: Color = tint if active else tint.lerp(PAPER, 0.54)
-            draw_polyline(path.points, base, 18 if active else 13, true)
-            if not active:
-                draw_line(path.at(45), path.at(67), PAPER, 18, true)
-            else:
-                var a: Vector2 = path.at(68)
-                var end: Vector2 = path.at(80)
-                var side := (end-a).orthogonal().normalized() * 7
-                stroke([a+side,end,a-side], Color.WHITE, 4)
-                var t: float = ripples[source]
-                if t < 1:
-                    var spark: Vector2 = path.at(44+(path.length-86)*t)
-                    disk(spark,14,Color(PAPER,0.28))
-                    glint(spark,12,PAPER)
+    for run in visible_track_runs():
+        var source: String = run.source
+        var path = paths[run.segments[0]]
+        draw_polyline(run.points, run.color, run.width, true)
+        if run.gap:
+            draw_line(path.at(45), path.at(67), PAPER, 18, true)
+        elif run.active:
+            var a: Vector2 = path.at(68)
+            var end: Vector2 = path.at(80)
+            var side := (end-a).orthogonal().normalized() * 7
+            stroke([a+side,end,a-side], Color.WHITE, 4)
+            var t: float = ripples[source]
+            if t < 1:
+                var spark: Vector2 = path.at(44+(path.length-86)*t)
+                disk(spark,14,Color(PAPER,0.28))
+                glint(spark,12,PAPER)
     if game.config.linked:
         var a: Vector2 = positions.J2
         var b: Vector2 = positions.J3
@@ -203,16 +232,11 @@ func _draw() -> void:
             ring(p,41+u*39,Color(TINT[station],1-u),4)
         shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
         shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
-    for i in range(3):
-        var id: String = game.SWITCH_IDS[i]
+    # A vertex without a routing choice is ordinary rail, with no dot or
+    # other switch marker. Numbering remains stable when new forks appear.
+    for id in visible_switch_ids():
+        var i: int = game.SWITCH_IDS.find(id)
         var p: Vector2 = positions[id]
-        if id not in active_switches:
-            # A fixed junction is part of the track, not a clickable switch.
-            for target in game.routes[id]:
-                if target in active_tracks:
-                    disk(p,11,INK)
-                    break
-            continue
         if ripples[id] < 1:
             var t: float = ripples[id]
             ring(p,44+30*t,Color(BLUE,1-t),6-4*t)
