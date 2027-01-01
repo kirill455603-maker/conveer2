@@ -1,0 +1,37 @@
+name: Godot Android Alpha
+
+on:
+  push:
+    branches:
+      - main
+      - feature/**
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks-and-apk:
+    name: Godot tests and Android APK
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import project in Godot 4.8
+        run: godot --headless --path . --editor --import --quit
+      - name: Deterministic gameplay tests
+        run: godot --headless --path . -s res://tests/test_game.gd
+      - name: Build unsigned-for-release Android debug APK
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/not-that-train-debug.apk
+          test -s build/not-that-train-debug.apk
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: not-that-train-debug-apk
+          path: build/not-that-train-debug.apk
+          if-no-files-found: error
+          retention-days: 14

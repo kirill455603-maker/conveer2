@@ -1,0 +1,9 @@
+# Godot cache, local editor configuration and build output.
+.godot/
+.import/
+export.cfg
+export_credentials.cfg
+build/
+*.apk
+*.aab
+.DS_Store
