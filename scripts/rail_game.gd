@@ -91,8 +91,8 @@ func _build_endless_tracks(order: Array) -> void:
     for i in range(4):
         var pair := "J%d" % (4+i)
         positions[pair] = Vector2(90+180*i,515)
-        positions[order[i]] = Vector2(50+180*i,310)
-        positions[order[i+4]] = Vector2(130+180*i,390)
+        positions[order[i]] = Vector2(60+180*i,310)
+        positions[order[i+4]] = Vector2(mini(660,130+180*i),390)
         routes[pair] = [order[i],order[i+4]]
     tracks = make_paths(positions)
 
@@ -132,6 +132,16 @@ func edge(train: Dictionary) -> String:
 
 func make_paths(nodes: Dictionary) -> Dictionary:
     var paths := {}
+    if is_endless():
+        # Each endpoint is fixed at the actual junction position and has a
+        # shared vertical tangent, including the entrance. A hidden fork is
+        # just a smooth rail until its second destination becomes available.
+        for entry in config.entries:
+            paths[entry] = Route.new([nodes[entry],nodes[config.entries[entry]]],0.0,true)
+        for id in switch_ids():
+            for target in routes[id]:
+                paths[target] = Route.new([nodes[id],nodes[target]],0.0,true)
+        return paths
     for entry in config.entries:
         var a: Vector2 = nodes[entry]
         var b: Vector2 = nodes[config.entries[entry]]

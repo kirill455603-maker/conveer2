@@ -96,10 +96,28 @@ func visible_track_runs() -> Array[Dictionary]:
     var runs: Array[Dictionary] = []
     var active_tracks := visible_track_ids()
     var active_switches := visible_switch_ids()
+    var entry_fixed_roots: Array[String] = []
+    for entry in visible_entry_ids():
+        var entry_segments: Array[String] = [entry]
+        var entry_points: PackedVector2Array = paths[entry].points.duplicate()
+        var end: String = game.config.entries[entry]
+        while end in game.routes and end not in active_switches:
+            var exits: Array = game.routes[end].filter(func(id): return id in active_tracks)
+            if exits.size() != 1:
+                break
+            entry_fixed_roots.append(end)
+            end = exits[0]
+            entry_segments.append(end)
+            entry_points.append_array(paths[end].points.slice(1))
+        var joined := entry_segments.size() > 1
+        var warning := entry == game.warning_entry()
+        runs.append({"source":entry,"entry":true,"segments":entry_segments,"points":entry_points,
+            "active":warning,"tint":INK,"color":INK if joined or warning else MUTED,
+            "width":16 if joined or warning else 11,"gap":false})
     for source in game.routes:
         # A fixed junction reached by a previous outbound path is already
         # included in that path's run. The first entry, SPAWN, has its own paint.
-        if source not in active_switches and source in active_tracks:
+        if source not in active_switches and (source in active_tracks or source in entry_fixed_roots):
             continue
         for target in game.routes[source]:
             if target not in active_tracks:
@@ -117,10 +135,10 @@ func visible_track_runs() -> Array[Dictionary]:
             var continuous := segments.size() > 1
             var active: bool = game.outbound(source) == target
             var tint: Color = TINT.get(end, INK)
-            runs.append({"source": source, "segments": segments, "points": points,
+            runs.append({"source": source, "entry": false, "segments": segments, "points": points,
                 "active": active, "tint": tint,
-                "color": tint if active or continuous else tint.lerp(PAPER, 0.54),
-                "width": 18 if active else 13, "gap": not active and not continuous})
+                "color": tint if active or continuous else tint.lerp(PAPER, 0.32 if game.is_endless() else 0.54),
+                "width": 18 if active else 13, "gap": not active and not continuous and not game.is_endless()})
     return runs
 
 func _active_nodes() -> Array[String]:
@@ -169,7 +187,26 @@ func expansion_hint() -> String:
     return mechanic_hint if mechanic_age < 4.0 else ""
 
 func _direction(id: String) -> float:
-    return paths[game.outbound(id)].angle(0)
+    var path = paths[game.outbound(id)]
+    if game.is_endless():
+        var chord: Vector2 = path.at(minf(path.length,100.0))-path.at(0.0)
+        if absf(chord.x)>0.01:
+            chord.x = signf(chord.x)*maxf(absf(chord.x),absf(chord.y)*0.58)
+        return chord.angle()
+    return path.angle(0)
+
+func switch_label_position(id: String) -> Vector2:
+    if game.is_endless() and id in ["J4","J5","J6","J7"]:
+        return positions[id] + Vector2(61,6)
+    return positions[id] + Vector2(61 if id == "J3" else -61,0)
+
+func arrival_label_position(station: String, age: float) -> Vector2:
+    var p: Vector2 = positions[station]
+    if game.is_endless():
+        if game.positions[station].y < 350:
+            return p + Vector2(88,-3-age*8)
+        return p + Vector2(22 if game.positions[station].x > 560 else 12,-45-age*4)
+    return p - Vector2(0,59+age*30)
 
 func _arrival(station: String, points: int) -> void:
     effects.append({"station": station, "points": points, "age": 0.0})
@@ -205,13 +242,14 @@ func update_board(dt: float) -> void:
 func _draw() -> void:
     if game.hold_timer > 0:
         _time_field()
-    for entry in visible_entry_ids():
-        _entrance(entry)
     # Each terminal retains its identity when the points change.
     for run in visible_track_runs():
         var source: String = run.source
         var path = paths[run.segments[0]]
         draw_polyline(run.points, run.color, run.width, true)
+        if run.entry:
+            _entrance(source)
+            continue
         if run.gap:
             draw_line(path.at(45), path.at(67), PAPER, 18, true)
         elif run.active:
@@ -260,7 +298,7 @@ func _draw() -> void:
         for fx in effects:
             if fx.station == station:
                 if fx.points:
-                    scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*0.18
+                    scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*(0.11 if game.is_endless() else 0.18)
                 else:
                     p.x += sin(fx.age*49)*maxf(0,1.0-fx.age*3)*11
         if swap_age < 0.8:
@@ -284,8 +322,7 @@ func _draw() -> void:
         disk(p, 43, INK)
         disk(p, 36, Color.WHITE)
         arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
-        var label_x := 61 if id in ["J3","J4","J6"] else -61
-        label(str(i+1), p + Vector2(label_x, 0), 25, MUTED, 800)
+        label(str(i+1), switch_label_position(id), 25, MUTED, 800)
     if reveal_age < 1.3:
         var t := clampf(reveal_age/1.3,0.0,1.0)
         for id in reveal_nodes:
@@ -303,16 +340,31 @@ func _draw() -> void:
         var p: Vector2 = positions[fx.station]
         var color: Color = GREEN.darkened(0.25) if fx.points else RED
         var fade := clampf((0.78 - fx.age) * 3, 0, 1)
-        ring(p, 42 + fx.age * 44, Color(color,fade*0.65), 4)
+        var ring_radius: float = 42 + fx.age * 44
+        if game.is_endless():
+            var q := project_point(p)
+            var cap := minf(minf(q.x+spread,720+spread-q.x),minf(q.y-268,1010-q.y))/scale.x-3.0
+            ring_radius = minf(42+fx.age*23,cap)
+        if ring_radius >= 35:
+            ring(p,ring_radius,Color(color,fade*0.65),4)
         if fx.points:
             for i in range(10):
                 var u := minf(1,fx.age*1.5)
                 var dir := Vector2.RIGHT.rotated((i+0.25)*TAU/10)
                 var radius := 43+(1-pow(1-u,3))*(34+i%3*13)
                 var particle := p + dir*radius + Vector2.DOWN*48*u*u
+                var size := (1-u)*12+1
+                if game.is_endless():
+                    radius = 42+(1-pow(1-u,3))*(22+i%3*8)
+                    particle = p + dir*radius + Vector2.DOWN*32*u*u
+                    size = (1-u)*8+1
+                    var marker := project_point(particle)
+                    var margin := size*scale.x+4
+                    if marker.x-margin < -spread or marker.x+margin > 720+spread or marker.y-margin < 268 or marker.y+margin > 1010:
+                        continue
                 var tint: Color = TINT[fx.station] if i%2 else YELLOW
-                glint(particle,(1-u)*12+1,Color(tint,1-u))
-        label("+%d" % fx.points if fx.points else "Мимо", p - Vector2(0,59+fx.age*30), 28, Color(color,fade), 800)
+                glint(particle,size,Color(tint,1-u))
+        label("+%d" % fx.points if fx.points else "Мимо", arrival_label_position(fx.station,fx.age), 24 if game.is_endless() else 28, Color(color,fade), 800, 64 if game.is_endless() else 0)
 
 # The ripple, filling rim and moving arrows share the simulation clock:
 # pause and stop-time freeze the departure signal as well as the trains.
@@ -322,8 +374,6 @@ func _entrance(entry: String) -> void:
     var active := entry == game.warning_entry()
     var stops := game.preview(game.next_spawn) if active else []
     var color: Color = TINT[stops[0]] if stops.size() == 1 else BLUE
-    var line := INK if active else MUTED
-    draw_polyline(path.points,line,16 if active else 11,true)
     if not active:
         disk(start,27,INK)
         arrow(start,Vector2.from_angle(path.angle(0)),13,PAPER,5)

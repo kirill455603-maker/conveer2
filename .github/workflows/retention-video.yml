@@ -96,3 +96,60 @@ jobs:
           path: build/capture/recording.log
           if-no-files-found: ignore
           retention-days: 2
+
+  visual-audit:
+    name: Product Design actual portrait screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    container:
+      image: barichello/godot-ci:4.8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real viewport rendering tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri
+      - name: Prepare isolated novice and expert-fixture profile
+        shell: bash
+        run: |
+          echo "XDG_DATA_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          mkdir -p build/screen-audit
+          touch build/.gdignore
+      - name: Import project in Godot 4.8
+        run: godot --headless --path . --editor --import --quit
+      - name: Capture actual UI states without overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x1440x24 -nolisten tcp' \
+            timeout 600s godot --path . --rendering-method gl_compatibility \
+              --display-driver x11 --audio-driver Dummy \
+              --resolution 720x1280 --fixed-fps 15 --disable-vsync \
+              -s res://tests/capture_visual_audit.gd \
+              2>&1 | tee build/screen-audit/audit.log
+          grep -q '^AUDIT_OK: 10 captures .*clean viewport=true$' build/screen-audit/audit.log
+          if grep -Eq 'AUDIT_FAIL:|AUDIT_HEADLESS:' build/screen-audit/audit.log; then exit 1; fi
+          test "$(grep -c '^AUDIT_SHOT ' build/screen-audit/audit.log)" -eq 10
+          test "$(find build/screen-audit -maxdepth 1 -name '*.png' -size +0c | wc -l)" -eq 10
+          grep -q '^AUDIT_SPRING_RESET:' build/screen-audit/audit.log
+          grep -q '^AUDIT_MAIL_STAMP:' build/screen-audit/audit.log
+          grep -q '^AUDIT_PROFILE_FIXTURE: completed_campaign=20 (synthetic eligibility; no playthrough claim)$' build/screen-audit/audit.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conveer2-visual-audit
+          path: |
+            build/screen-audit/*.png
+            build/screen-audit/audit.log
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: conveer2-visual-audit-diagnostics
+          path: build/screen-audit
+          if-no-files-found: ignore
+          retention-days: 2

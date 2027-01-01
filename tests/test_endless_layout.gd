@@ -28,9 +28,18 @@ func run() -> void:
     var g = ui.game
     var prev_stage := 0
     var saw_zoom := false
+    var saw_warning := false
+    var saw_idle := false
     for _step in range(40000):
         if ui.mode != "playing":
             break
+        if g.network_stage() == 1:
+            if not saw_warning and g.warning_entry() != "":
+                verify_track_paint(ui,1)
+                saw_warning = true
+            if not saw_idle and g.warning_entry() == "" and g.elapsed > 0.1:
+                verify_track_paint(ui,1)
+                saw_idle = true
         if g.network_stage() != prev_stage:
             prev_stage = g.network_stage()
             verify_geometry(ui,prev_stage)
@@ -53,6 +62,7 @@ func run() -> void:
             if desired >= 0 and g.switches[id] != desired:
                 ui._act(id)
         ui._process(0.04)
+    expect(saw_warning and saw_idle,"fixed entrance paint verified during warning and idle")
     expect(saw_zoom and not g.finished and ui.mode == "playing", "real continuous play reaches every expansion without a result screen")
     verify_fixed_branch_colors(ui)
     ui.progress_data.completed = 0
@@ -60,6 +70,11 @@ func run() -> void:
     expect(g.endless_mechanics().is_empty(), "fresh campaign player begins without special rules")
     ui._start_level(1)
     expect(is_equal_approx(ui.board.scale.x,1.0) and ui.board.visible_track_ids().size() == ui.game.tracks.size(), "campaign uses original scale and all existing tracks")
+    var campaign_gap := false
+    for run in ui.board.visible_track_runs():
+        if run.get("gap",false):
+            campaign_gap = true
+    expect(campaign_gap,"campaign retains original inactive-route style")
     ui.free()
     await process_frame
     print("Network layout: %d checks, %d failures" % [checks,failures])
@@ -84,12 +99,16 @@ func verify_geometry(ui, stage: int) -> void:
             ui._input(key)
             expect(g.switches[id] == old, "locked keyboard control cannot alter the fixed route")
             continue
+        var before_angle: float = ui.board._direction(id)
         var event := InputEventMouseButton.new()
         event.button_index = MOUSE_BUTTON_LEFT
         event.pressed = true
         event.position = ui.board.get_transform() * ui.board.positions[id]
         ui._gui_input(event)
         expect(g.switches[id] != old, "touch at visible switch changes route")
+        var after_angle: float = ui.board._direction(id)
+        expect(absf(angle_difference(before_angle,after_angle)) >= 0.9,"selected arrow rotates to a meaningfully distinct heading")
+        expect(signf(cos(after_angle)) == signf(ui.board.positions[g.outbound(id)].x-ui.board.positions[id].x),"arrow points to chosen branch")
         ui._input(key)
         expect(g.switches[id] == old, "touch route can be restored by keyboard")
     verify_viewports(ui)
@@ -103,6 +122,7 @@ func verify_viewports(ui) -> void:
         ui.board.layout(extra)
         verify_touch_centers(ui)
         var active: Array[String] = g.active_switch_ids()
+        var label_boxes: Array[Rect2] = []
         for i in range(active.size()):
             var id: String = active[i]
             var rect: Rect2 = ui.buttons[id]
@@ -111,11 +131,35 @@ func verify_viewports(ui) -> void:
             for j in range(i+1,active.size()):
                 expect(not rect.intersects(ui.buttons[active[j]]),"no overlapping fork hit targets")
             expect(not rect.intersects(ui.board.hit_rect(ui.board.mail_position())),"no overlap with mail control")
+            if ui.board.has_method("switch_label_position"):
+                var q: Vector2 = ui.board.project_point(ui.board.switch_label_position(id))
+                var half: Vector2 = Vector2(15,14)*ui.board.scale.x
+                var box := Rect2(q-half,half*2)
+                for other in label_boxes:
+                    expect(not box.intersects(other),"switch labels are separated")
+                label_boxes.append(box)
+                expect(box.position.x >= -extra and box.end.x <= 720+extra,"switch label inside field")
+            else:
+                expect(false,"switch label positions available for visual checks")
         for station in g.active_station_ids():
             var center: Vector2 = ui.board.project_point(ui.board.positions[station])
             var r: float = 43.0 * ui.board.scale.x
             expect(center.x-r >= -extra and center.x+r <= 720+extra,"station symbol fully within visible width")
             expect(center.y-r >= 250 and center.y+r <= 1010,"station symbol clear of HUD")
+            if ui.board.has_method("arrival_label_position"):
+                for age in [0.0,0.78]:
+                    var q: Vector2 = ui.board.project_point(ui.board.arrival_label_position(station,age))
+                    var half: Vector2 = Vector2(32,12)*ui.board.scale.x
+                    expect(q.x-half.x >= -extra and q.x+half.x <= 720+extra and q.y-half.y >= 268,"arrival label stays within playfield")
+                    # Closest point of score box to another station's center.
+                    for other in g.active_station_ids():
+                        if other == station:
+                            continue
+                        var c: Vector2 = ui.board.project_point(ui.board.positions[other])
+                        var near := c.clamp(q-half,q+half)
+                        expect(near.distance_to(c) >= r,"arrival label does not overlap another station")
+            else:
+                expect(false,"arrival label positions available for HUD overlap checks")
     ui.board.layout(ui.spread)
 
 func verify_touch_centers(ui) -> void:
@@ -138,7 +182,11 @@ func verify_track_paint(ui, stage: int) -> void:
     var g = ui.game
     var board = ui.board
     var coverage := {}
+    var entry_run := {}
     for run in board.visible_track_runs():
+        expect(not run.gap,"endless rails have no artificial paper gap")
+        if run.get("entry",false) and run.source == "SPAWN":
+            entry_run = run
         for segment in run.segments:
             coverage[segment] = int(coverage.get(segment,0))+1
         for node in run.segments.slice(0,-1):
@@ -147,8 +195,13 @@ func verify_track_paint(ui, stage: int) -> void:
         if run.segments.size()>1 and run.segments.back() in g.active_station_ids():
             expect(run.color == board.TINT[run.segments.back()] and not run.gap,"continuous terminal paint")
     for track in g.active_track_ids():
-        if track not in g.active_entry_ids():
-            expect(coverage.get(track,0)==1,"each visible track drawn once")
+        expect(coverage.get(track,0)==1,"each visible track including entries drawn once")
+    if stage == 1:
+        expect(not entry_run.is_empty(),"fixed SPAWN and J1 drawn in one entry run")
+        if not entry_run.is_empty():
+            expect(entry_run.segments == ["SPAWN","J2"],"single uninterrupted central entrance")
+            expect(entry_run.points[0] == board.positions.SPAWN and entry_run.points[-1] == board.positions.J2 and entry_run.points.count(board.positions.J1)==1,"continuous centerline with one fixed join")
+            expect(entry_run.color == board.INK and entry_run.width==16 and not entry_run.gap,"same neutral width/color during warning and idle")
     if stage == 2:
         var terminal: String = g.config.order[2]
         var original: int = g.switches.J1
