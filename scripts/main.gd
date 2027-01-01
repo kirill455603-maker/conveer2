@@ -17,7 +17,7 @@ const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
 
 var progress_data: Dictionary = {}
 var selected_level: int = 1
-var game: RefCounted
+var game: Variant
 var mode: String = "menu"
 var canvas_origin := Vector2.ZERO
 var canvas_scale: float = 1.0
