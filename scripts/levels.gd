@@ -3,6 +3,7 @@ extends RefCounted
 const SWAP_AFTER := 9
 const MAX_LEVELS: int = 20
 const STATIONS: Array[String] = ["RED", "YELLOW", "BLUE", "GREEN"]
+const EXTRA_STATIONS: Array[String] = ["PURPLE", "ORANGE", "PINK", "TEAL"]
 const TITLES: Array[String] = [
     "Первый рейс", "Вторая платформа", "Экспресс", "Час пик",
     "Грузовой состав", "Островной узел", "Пружинная стрелка",
@@ -50,15 +51,72 @@ const MAPS := [
 const APPROACHES := ["SPAWN","WEST","EAST","WEST","SPAWN","EAST","SPAWN","EAST","WEST"]
 const ENTRY_NAMES := {"SPAWN":"Снизу","WEST":"Слева","EAST":"Справа"}
 const DISTRICTS := ["Центр", "Острова", "Парк", "Порт"]
-const ORDERS := [
-    ["RED", "YELLOW", "BLUE", "GREEN"],
-    ["BLUE", "RED", "GREEN", "YELLOW"],
-    ["YELLOW", "GREEN", "RED", "BLUE"],
-    ["GREEN", "BLUE", "YELLOW", "RED"]
-]
+# Enumerate all 24 permutations deterministically (four choices, then three, then two).
+# Ordered blocks are not used in play: a stride coprime to 24 prevents a four-map cycle.
+static func _station_order(serial: int) -> Array[String]:
+    var index := posmod(serial, 24)
+    var pool: Array[String] = STATIONS.duplicate()
+    var result: Array[String] = []
+    for stride: int in [6, 2, 1, 1]:
+        result.append(pool.pop_at(floori(float(index) / stride)))
+        index %= stride
+    return result
 
 static func build(number: int) -> Dictionary:
     var level := clampi(number, 1, MAX_LEVELS)
+    var serial := 0 if level <= 2 else (level - 2) * 7
+    return _assemble(level, ((level - 1) >> 1) % MAPS.size(), _station_order(serial), 9320 + level)
+
+# seed is supplied by the caller: a UTC day key or a saved run seed, never a clock here.
+# Replays use identical entrance, station and timetable rules on every device.
+static func build_challenge(mode: String, seed_value: int, round_number: int = 1) -> Dictionary:
+    if mode not in ["daily", "endless"]:
+        return {}
+    var stage := 1 if mode == "daily" else maxi(1, round_number)
+    var from_zero := stage - 1
+    var rank := posmod(seed_value, 24) + posmod(from_zero, 24) * 7
+    var map_index := (posmod(seed_value, MAPS.size()) + posmod(from_zero, MAPS.size())) % MAPS.size()
+    var archetype: int
+    var count: int
+    if mode == "daily":
+        # A compact route puzzle; access never depends on a late campaign purchase/unlock.
+        const DAILY := [3, 5, 6, 7, 8, 11]
+        archetype = DAILY[posmod(seed_value, DAILY.size())]
+        count = 10 + posmod(seed_value, 3)
+    else:
+        const INTRO := [3, 4, 5, 7, 8, 11, 13, 15, 17]
+        const ADVANCED := [16, 18, 19, 20, 13, 15, 17]
+        archetype = INTRO[from_zero] if from_zero < INTRO.size() else ADVANCED[posmod(from_zero - INTRO.size(), ADVANCED.size())]
+        # Never allocate an unbounded 'infinite' wave; the next round starts on a cleared board.
+        count = 6 + 2 * mini(from_zero, 6)
+    # Mixing keeps nearby seeds useful but never perturbs global random state.
+    var wave_seed := posmod(seed_value, 2147483647) * 48271 + posmod(from_zero, 2147483647) * 8191
+    var cfg := _assemble(archetype, map_index, _station_order(rank), wave_seed, count)
+    cfg.mode = mode
+    cfg.seed = seed_value
+    cfg.round = stage
+    cfg.title = "Смена дня" if mode == "daily" else "Раунд %d" % stage
+    return cfg
+
+# One complete, precomputed expanding network. No live edge is ever replaced.
+static func build_endless(seed_value: int, completed_campaign: int = MAX_LEVELS) -> Dictionary:
+    var layout := _assemble(8, posmod(seed_value, MAPS.size()), _station_order(posmod(seed_value, 24)), 0, 6)
+    layout.mode = "endless"
+    layout.seed = seed_value
+    layout.continuous = true
+    layout.title = "Без конца"
+    layout.intro = "Сверяй фигуры поездов и станций."
+    layout.spring = false
+    layout.reserve = false
+    layout.campaign_completed = clampi(completed_campaign, 0, MAX_LEVELS)
+    for i in range(EXTRA_STATIONS.size()):
+        layout.order.append(EXTRA_STATIONS[posmod(seed_value + i, EXTRA_STATIONS.size())])
+    layout.holds = 2
+    layout.lives = 3
+    layout.wave.clear()
+    return layout
+
+static func _assemble(level: int, map_index: int, order: Array[String], wave_seed: int, count_override := 0) -> Dictionary:
     var pair := (level - 1) >> 1
     var district := floori((level - 1) / 5.0)
     var spring := level in [7, 8, 10, 12, 16, 18]
@@ -87,9 +145,11 @@ static func build(number: int) -> Dictionary:
         interval += 0.3
         if level < 19:
             count -= 3
+    if count_override > 0:
+        count = count_override
     var wave: Array[Dictionary] = []
     var rng := RandomNumberGenerator.new()
-    rng.seed = 9320 + level
+    rng.seed = wave_seed
     var bag: Array[String] = []
     var at := 1.1
     for i in range(count):
@@ -116,7 +176,7 @@ static func build(number: int) -> Dictionary:
         if level < 5:
             entry = "WEST" if level >= 3 and (i+level) % 2 else "SPAWN"
         if direct:
-            var left: bool = ORDERS[district].find(station) < 2
+            var left: bool = order.find(station) < 2
             if level >= 19 and i >= SWAP_AFTER:
                 left = not left
             entry = "SPAWN" if dual or i % 3 == 1 else ("WEST" if left else "EAST")
@@ -130,8 +190,8 @@ static func build(number: int) -> Dictionary:
             "mail": level >= 17 and i % 4 == 1
         })
     return {
-        "entries": entries, "direct": direct, "map": pair % MAPS.size(),
-        "number": level, "district": DISTRICTS[district], "order": ORDERS[district],
+        "entries": entries, "direct": direct, "map": map_index,
+        "number": level, "district": DISTRICTS[district], "order": order,
         "title": TITLES[level - 1], "wave": wave,
         "lives": 1 if level == 1 else (2 if level < 8 else 3),
         "holds": 2 if level < 10 else 1,

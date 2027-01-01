@@ -2,6 +2,7 @@ extends Node
 ## Yandex Mobile Ads 8.8.0. SDK scripts are loaded only in an enabled Android build.
 signal changed
 signal closed(rewarded: bool)
+signal interstitial_shown
 const API := "res://addons/yandex_mobile_ads/api/"
 const VIDEO := "rewarded"
 const BREAK := "interstitial"
@@ -111,6 +112,8 @@ func _dismissed(token: int) -> void:
     if token != serial or presenting == "" or dismissed:
         return
     dismissed = true
+    if presenting == BREAK:
+        interstitial_shown.emit()
     if presenting == VIDEO and not earned:
         # Yandex may deliver ad_rewarded after ad_dismissed.
         deadline = Time.get_ticks_msec() + 3000

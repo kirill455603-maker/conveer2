@@ -12,13 +12,27 @@ var spread := 0.0
 var clock := 0.0
 var guide := ""
 var skin := "classic"
+## The map has its own camera. HUD, menus and simulation stay at scale 1.
+const CAMERA_PIVOT := Vector2(360,650)
+const ZOOM_STEP := 0.015
+const DISCONNECTED_START := 76.0
+var camera_target := 1.0
+var reveal_age := 10.0
+var reveal_nodes: Array[String] = []
+var prior_nodes: Array[String] = []
 const MAIL_POSITION := Vector2(360,435)
+var mechanics_seen: Array[String] = []
+var mechanic_hint := ""
+var mechanic_age := 10.0
+const MECHANIC_HINTS := {"express":"Экспресс: быстрее обычного поезда.","cargo":"Грузовой состав: движется медленнее.","spring":"Стрелка 1 возвращается влево после проезда новых поездов.","reserve":"Серия из 5 рейсов возвращает стоп-время.","transfer":"Два знака: один останется после первой стрелки.","mail":"Почтовый рейс: нажми на конверт."}
 
 func _init(model: RailGame) -> void:
     mouse_filter = Control.MOUSE_FILTER_IGNORE
+    pivot_offset = CAMERA_PIVOT
     game = model
     game.arrival.connect(_arrival)
     game.map_changed.connect(_remap)
+    game.network_expanded.connect(_on_network_expanded)
     reset()
 
 # Map normalized progress onto a wider diagram without changing simulation time.
@@ -26,10 +40,11 @@ func layout(extra: float) -> void:
     spread = extra
     positions = game.positions.duplicate()
     for id in positions:
-        positions[id].x = 360 + (positions[id].x - 360) * (1.0 + spread / 300)
+        positions[id].x = 360 + (positions[id].x - 360) * (1.0 + spread / (420.0 if game.is_endless() else 300.0))
     # Keep the terminal tracks diagonal at maximum width.
-    for id in ["J2", "J3"]:
-        positions[id].y += maxf(0, spread * 0.3 - 115)
+    if not game.is_endless():
+        for id in ["J2", "J3"]:
+            positions[id].y += maxf(0, spread * 0.3 - 115)
     paths = game.make_paths(positions) if spread else game.tracks
     queue_redraw()
 
@@ -39,17 +54,169 @@ func _remap() -> void:
     effects.clear()
 
 func reset() -> void:
+    camera_target = 1.0
+    scale = Vector2.ONE
+    reveal_age = 10.0
+    reveal_nodes.clear()
+    prior_nodes = _active_nodes()
     layout(spread)
     effects.clear()
     guide = ""
     swap_age = 2.0
-    for id in game.SWITCH_IDS:
+    angles.clear()
+    last_route.clear()
+    ripples.clear()
+    mechanics_seen.clear()
+    if game.is_endless():
+        mechanics_seen.assign(game.endless_mechanics())
+    mechanic_hint = ""
+    mechanic_age = 10.0
+    for id in game.switch_ids():
         angles[id] = _direction(id)
         last_route[id] = game.outbound(id)
         ripples[id] = 1.0
 
+func visible_station_ids() -> Array[String]:
+    return game.active_station_ids()
+
+func visible_entry_ids() -> Array[String]:
+    return game.active_entry_ids()
+
+func visible_switch_ids() -> Array[String]:
+    return game.active_switch_ids()
+
+func visible_track_ids() -> Array[String]:
+    return game.active_track_ids()
+
+# Visible paint runs follow routing decisions, not the precomputed graph's
+# internal vertices. An unopened fork inherits its single terminal's color
+# along both segments; only a real two-way switch splits them into separate
+# tracks. A visible inactive switch intentionally disconnects only the first
+# short portion of its branch, never an internal fixed junction.
+func _disconnected_points(path: RailGame.Route, distance: float) -> PackedVector2Array:
+    var result := PackedVector2Array([path.at(distance)])
+    for i in range(1,path.points.size()):
+        if path.lengths[i] > distance + 0.0001:
+            result.append(path.points[i])
+    return result
+
+func visible_track_runs() -> Array[Dictionary]:
+    var runs: Array[Dictionary] = []
+    var active_tracks := visible_track_ids()
+    var active_switches := visible_switch_ids()
+    var entry_fixed_roots: Array[String] = []
+    for entry in visible_entry_ids():
+        var entry_segments: Array[String] = [entry]
+        var entry_points: PackedVector2Array = paths[entry].points.duplicate()
+        var end: String = game.config.entries[entry]
+        while end in game.routes and end not in active_switches:
+            var exits: Array = game.routes[end].filter(func(id): return id in active_tracks)
+            if exits.size() != 1:
+                break
+            entry_fixed_roots.append(end)
+            end = exits[0]
+            entry_segments.append(end)
+            entry_points.append_array(paths[end].points.slice(1))
+        var joined := entry_segments.size() > 1
+        var warning := entry == game.warning_entry()
+        runs.append({"source":entry,"entry":true,"segments":entry_segments,"points":entry_points,
+            "active":warning,"tint":INK,"color":INK if joined or warning else MUTED,
+            "width":16 if joined or warning else 11,"gap":false,"trim_start":0.0})
+    for source in game.routes:
+        # A fixed junction reached by a previous outbound path is already
+        # included in that path's run. The first entry, SPAWN, has its own paint.
+        if source not in active_switches and (source in active_tracks or source in entry_fixed_roots):
+            continue
+        for target in game.routes[source]:
+            if target not in active_tracks:
+                continue
+            var segments: Array[String] = [target]
+            var active: bool = game.outbound(source) == target
+            var trim: float = DISCONNECTED_START if game.is_endless() and source in active_switches and not active else 0.0
+            var points: PackedVector2Array = _disconnected_points(paths[target],trim) if trim>0.0 else paths[target].points.duplicate()
+            var end: String = target
+            while end in game.routes and end not in active_switches:
+                var exits: Array = game.routes[end].filter(func(id): return id in active_tracks)
+                if exits.size() != 1:
+                    break
+                end = exits[0]
+                segments.append(end)
+                points.append_array(paths[end].points.slice(1))
+            var continuous := segments.size() > 1
+            var tint: Color = TINT.get(end, INK)
+            runs.append({"source": source, "entry": false, "segments": segments, "points": points,
+                "active": active, "tint": tint,
+                "color": tint if active or (continuous and not game.is_endless()) else tint.lerp(PAPER, 0.32 if game.is_endless() else 0.54),
+                "width": 18 if active else 13, "trim_start":trim,
+                "gap": trim > 0.0 or (not active and not continuous and not game.is_endless())})
+    return runs
+
+func _active_nodes() -> Array[String]:
+    var nodes := visible_station_ids()
+    nodes.append_array(visible_entry_ids())
+    nodes.append_array(visible_switch_ids())
+    return nodes
+
+func _on_network_expanded(stage: int) -> void:
+    if not game.is_endless():
+        return
+    var nodes := _active_nodes()
+    reveal_nodes.clear()
+    for id in nodes:
+        if id not in prior_nodes:
+            reveal_nodes.append(id)
+    prior_nodes = nodes
+    reveal_age = 0.0
+    # Retain legibility at 320px and room for entrance warning rings.
+    # Start at the campaign's safe scale and ease out up to 12% as the map fills.
+    camera_target = 1.0 - clampi(stage - 1,0,8) * ZOOM_STEP
+    queue_redraw()
+
+func project_point(local_point: Vector2) -> Vector2:
+    # Main's button coordinates omit its shared layout origin (board.position).
+    # Read the actual CanvasItem transform; never duplicate camera mathematics.
+    return get_transform() * local_point - position
+
+func mail_position() -> Vector2:
+    return Vector2(360,675) if game.is_endless() else MAIL_POSITION
+
+func hit_rect(center: Vector2, radius: float = 62.0) -> Rect2:
+    var projected := project_point(center)
+    var half := Vector2.ONE * radius * scale.x
+    return Rect2(projected - half, 2.0 * half)
+
+func expansion_hint() -> String:
+    if not game.is_endless():
+        return ""
+    if reveal_age < 2.8 and (reveal_age < 1.4 or mechanic_age >= 4.0):
+        if "WEST" in reveal_nodes:
+            return "Открыт новый вход слева!"
+        if "EAST" in reveal_nodes:
+            return "Открыт новый вход справа!"
+        return "Открыта новая станция. Сверяй фигуры!"
+    return mechanic_hint if mechanic_age < 4.0 else ""
+
 func _direction(id: String) -> float:
-    return paths[game.outbound(id)].angle(0)
+    var path = paths[game.outbound(id)]
+    if game.is_endless():
+        var chord: Vector2 = path.at(minf(path.length,100.0))-path.at(0.0)
+        if absf(chord.x)>0.01:
+            chord.x = signf(chord.x)*maxf(absf(chord.x),absf(chord.y)*0.58)
+        return chord.angle()
+    return path.angle(0)
+
+func switch_label_position(id: String) -> Vector2:
+    if game.is_endless() and id in ["J4","J5","J6","J7"]:
+        return positions[id] + Vector2(61,6)
+    return positions[id] + Vector2(61 if id == "J3" else -61,0)
+
+func arrival_label_position(station: String, age: float) -> Vector2:
+    var p: Vector2 = positions[station]
+    if game.is_endless():
+        if game.positions[station].y < 350:
+            return p + Vector2(88,-3-age*8)
+        return p + Vector2(22 if game.positions[station].x > 560 else 12,-45-age*4)
+    return p - Vector2(0,59+age*30)
 
 func _arrival(station: String, points: int) -> void:
     effects.append({"station": station, "points": points, "age": 0.0})
@@ -57,7 +224,20 @@ func _arrival(station: String, points: int) -> void:
 func update_board(dt: float) -> void:
     clock += dt
     swap_age += dt
-    for id in game.SWITCH_IDS:
+    reveal_age += dt
+    mechanic_age += dt
+    if game.is_endless():
+        var current: Array[String] = game.endless_mechanics()
+        for key in current:
+            if key not in mechanics_seen:
+                mechanic_hint = MECHANIC_HINTS.get(key, "")
+                mechanic_age = 0.0
+                break
+        mechanics_seen.assign(current)
+    if game.is_endless() and not is_equal_approx(scale.x,camera_target):
+        var zoom := lerpf(scale.x,camera_target,1.0-exp(-dt*5.0))
+        scale = Vector2.ONE * (camera_target if absf(zoom-camera_target) < 0.0001 else zoom)
+    for id in game.switch_ids():
         if last_route[id] != game.outbound(id):
             last_route[id] = game.outbound(id)
             ripples[id] = 0.0
@@ -72,28 +252,26 @@ func update_board(dt: float) -> void:
 func _draw() -> void:
     if game.hold_timer > 0:
         _time_field()
-    for entry in game.config.entries:
-        _entrance(entry)
     # Each terminal retains its identity when the points change.
-    for source in game.routes:
-        for target in game.routes[source]:
-            var active: bool = game.outbound(source) == target
-            var tint: Color = TINT.get(target, INK)
-            var path = paths[target]
-            var base: Color = tint if active else tint.lerp(PAPER, 0.54)
-            draw_polyline(path.points, base, 18 if active else 13, true)
-            if not active:
-                draw_line(path.at(45), path.at(67), PAPER, 18, true)
-            else:
-                var a: Vector2 = path.at(68)
-                var end: Vector2 = path.at(80)
-                var side := (end-a).orthogonal().normalized() * 7
-                stroke([a+side,end,a-side], Color.WHITE, 4)
-                var t: float = ripples[source]
-                if t < 1:
-                    var spark: Vector2 = path.at(44+(path.length-86)*t)
-                    disk(spark,14,Color(PAPER,0.28))
-                    glint(spark,12,PAPER)
+    for run in visible_track_runs():
+        var source: String = run.source
+        var path = paths[run.segments[0]]
+        draw_polyline(run.points, run.color, run.width, true)
+        if run.entry:
+            _entrance(source)
+            continue
+        if run.gap and not game.is_endless():
+            draw_line(path.at(45), path.at(67), PAPER, 18, true)
+        elif run.active:
+            var a: Vector2 = path.at(68)
+            var end: Vector2 = path.at(80)
+            var side := (end-a).orthogonal().normalized() * 7
+            stroke([a+side,end,a-side], Color.WHITE, 4)
+            var t: float = ripples[source]
+            if t < 1:
+                var spark: Vector2 = path.at(44+(path.length-86)*t)
+                disk(spark,14,Color(PAPER,0.28))
+                glint(spark,12,PAPER)
     if game.config.linked:
         var a: Vector2 = positions.J2
         var b: Vector2 = positions.J3
@@ -102,10 +280,20 @@ func _draw() -> void:
         disk(mid,25,BLUE)
         arrow(mid+Vector2(0,-8),Vector2.LEFT,11,PAPER,4)
         arrow(mid+Vector2(0,8),Vector2.RIGHT,11,PAPER,4)
-    if game.config.spring:
-        var mark: Vector2 = positions.J1 + Vector2(0,-79)
-        disk(mark,25,BLUE)
-        icon("retry",mark,PAPER)
+    var spring_visible := bool(game.config.spring)
+    var spring_active := spring_visible
+    if game.is_endless():
+        spring_visible = "spring" in game.endless_mechanics()
+        spring_active = false
+        var leading := -1.0
+        for train in game.trains:
+            if train.to == "J1" and float(train.progress)>leading:
+                leading = float(train.progress)
+                spring_active = bool(train.get("spring",false))
+    if spring_visible:
+        var mark: Vector2 = positions.J1 + (Vector2(84,0) if game.is_endless() else Vector2(0,-79))
+        disk(mark,25,BLUE if spring_active else FAINT)
+        icon("retry",mark,PAPER if spring_active else MUTED)
     if game.config.tunnel:
         for id in ["J2","J3"]:
             var path = paths[id]
@@ -114,13 +302,13 @@ func _draw() -> void:
                 var normal := Vector2.from_angle(path.angle(path.length*f)).orthogonal()
                 stroke([p-normal*25,p+normal*25],INK,11)
                 stroke([p-normal*16,p+normal*16],PAPER,4)
-    for station in game.STATIONS:
+    for station in visible_station_ids():
         var p: Vector2 = positions[station]
         var scale_factor := 1.0
         for fx in effects:
             if fx.station == station:
                 if fx.points:
-                    scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*0.18
+                    scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*(0.11 if game.is_endless() else 0.18)
                 else:
                     p.x += sin(fx.age*49)*maxf(0,1.0-fx.age*3)*11
         if swap_age < 0.8:
@@ -129,8 +317,10 @@ func _draw() -> void:
             ring(p,41+u*39,Color(TINT[station],1-u),4)
         shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
         shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
-    for i in range(3):
-        var id: String = game.SWITCH_IDS[i]
+    # A vertex without a routing choice is ordinary rail, with no dot or
+    # other switch marker. Numbering remains stable when new forks appear.
+    for id in visible_switch_ids():
+        var i: int = game.switch_ids().find(id)
         var p: Vector2 = positions[id]
         if ripples[id] < 1:
             var t: float = ripples[id]
@@ -142,27 +332,49 @@ func _draw() -> void:
         disk(p, 43, INK)
         disk(p, 36, Color.WHITE)
         arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
-        label(str(i+1), p + Vector2(61 if id == "J3" else -61, 0), 25, MUTED, 800)
+        label(str(i+1), switch_label_position(id), 25, MUTED, 800)
+    if reveal_age < 1.3:
+        var t := clampf(reveal_age/1.3,0.0,1.0)
+        for id in reveal_nodes:
+            var p: Vector2 = positions[id]
+            var radius := 43.0 if id in game.station_ids() else 49.0
+            ring(p,radius+16.0*t,Color(BLUE,0.65*(1.0-t)),4)
     for train in game.trains:
         _train(train)
     if game.pending_mail() >= 0:
-        ring(MAIL_POSITION,53+4*sin(clock*7),YELLOW,5)
-        disk(MAIL_POSITION,46,INK)
-        envelope(MAIL_POSITION,YELLOW)
+        var mail_pos := mail_position()
+        ring(mail_pos,53+4*sin(clock*7),YELLOW,5)
+        disk(mail_pos,46,INK)
+        envelope(mail_pos,YELLOW)
     for fx in effects:
         var p: Vector2 = positions[fx.station]
         var color: Color = GREEN.darkened(0.25) if fx.points else RED
         var fade := clampf((0.78 - fx.age) * 3, 0, 1)
-        ring(p, 42 + fx.age * 44, Color(color,fade*0.65), 4)
+        var ring_radius: float = 42 + fx.age * 44
+        if game.is_endless():
+            var q := project_point(p)
+            var cap := minf(minf(q.x+spread,720+spread-q.x),minf(q.y-268,1010-q.y))/scale.x-3.0
+            ring_radius = minf(42+fx.age*23,cap)
+        if ring_radius >= 35:
+            ring(p,ring_radius,Color(color,fade*0.65),4)
         if fx.points:
             for i in range(10):
                 var u := minf(1,fx.age*1.5)
                 var dir := Vector2.RIGHT.rotated((i+0.25)*TAU/10)
                 var radius := 43+(1-pow(1-u,3))*(34+i%3*13)
                 var particle := p + dir*radius + Vector2.DOWN*48*u*u
+                var size := (1-u)*12+1
+                if game.is_endless():
+                    radius = 42+(1-pow(1-u,3))*(22+i%3*8)
+                    particle = p + dir*radius + Vector2.DOWN*32*u*u
+                    size = (1-u)*8+1
+                    var marker := project_point(particle)
+                    var margin := size*scale.x+4
+                    if marker.x-margin < -spread or marker.x+margin > 720+spread or marker.y-margin < 268 or marker.y+margin > 1010:
+                        continue
                 var tint: Color = TINT[fx.station] if i%2 else YELLOW
-                glint(particle,(1-u)*12+1,Color(tint,1-u))
-        label("+%d" % fx.points if fx.points else "Мимо", p - Vector2(0,59+fx.age*30), 28, Color(color,fade), 800)
+                glint(particle,size,Color(tint,1-u))
+        label("+%d" % fx.points if fx.points else "Мимо", arrival_label_position(fx.station,fx.age), 24 if game.is_endless() else 28, Color(color,fade), 800, 64 if game.is_endless() else 0)
 
 # The ripple, filling rim and moving arrows share the simulation clock:
 # pause and stop-time freeze the departure signal as well as the trains.
@@ -172,8 +384,6 @@ func _entrance(entry: String) -> void:
     var active := entry == game.warning_entry()
     var stops := game.preview(game.next_spawn) if active else []
     var color: Color = TINT[stops[0]] if stops.size() == 1 else BLUE
-    var line := INK if active else MUTED
-    draw_polyline(path.points,line,16 if active else 11,true)
     if not active:
         disk(start,27,INK)
         arrow(start,Vector2.from_angle(path.angle(0)),13,PAPER,5)

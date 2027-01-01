@@ -6,6 +6,15 @@ const REMOVE_ADS := "remove_ads"
 const PRODUCTS := [PRODUCT, REMOVE_ADS]
 const ADAPTER := "res://scripts/rustore_pay.gd"
 const GOAL := 12
+# Earned from campaign stars; no claims, purchases or expiring rewards.
+const FREE := {
+    "classic": {"stars": 0, "title": "Классика"},
+    "amber": {"stars": GOAL, "title": "Янтарь"},
+    "jade": {"stars": 24, "title": "Малахит"},
+    "cobalt": {"stars": 36, "title": "Кобальт"},
+    "sunset": {"stars": 48, "title": "Закат"},
+    "comet": {"stars": 60, "title": "Комета"},
+}
 const SETTINGS := "user://depot.cfg"
 var selected := "classic"
 var rights := {}
@@ -82,7 +91,15 @@ func _failed() -> void:
     changed.emit()
 
 func available(key: String, stars: int) -> bool:
-    return key == "classic" or (key == "amber" and stars >= GOAL) or (key == "polar" and owns(PRODUCT))
+    if key == "polar":
+        return owns(PRODUCT)
+    return FREE.has(key) and stars >= int(FREE[key].stars)
+
+static func next_livery(stars: int) -> String:
+    for key in FREE:
+        if int(FREE[key].stars) > stars:
+            return key
+    return ""
 
 func current(stars: int) -> String:
     return selected if available(selected, stars) else "classic"
