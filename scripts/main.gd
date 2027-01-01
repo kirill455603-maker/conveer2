@@ -124,7 +124,7 @@ func _start_challenge(kind: String, seed_value: int) -> void:
     play_mode = kind
     challenge_seed = seed_value
     if kind == "endless":
-        game.reset_endless(challenge_seed)
+        game.reset_endless(challenge_seed, int(progress_data.completed))
         previous_delivered = challenge_book.best_delivered()
         checkpoint_delivered = 0
         checkpoint_seconds = 0.0
@@ -261,8 +261,10 @@ func _input(event: InputEvent) -> void:
         elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result", "brief"]:
             _act("primary")
         elif mode == "playing":
-            if event.keycode in [KEY_1, KEY_2, KEY_3]:
-                _act(game.SWITCH_IDS[event.keycode-KEY_1])
+            if event.keycode >= KEY_1 and event.keycode <= KEY_7:
+                var index := int(event.keycode - KEY_1)
+                if index < game.switch_ids().size():
+                    _act(game.switch_ids()[index])
             elif event.keycode == KEY_F:
                 _act("stamp_" + str(game.pending_mail()))
             elif event.keycode == KEY_SPACE:
@@ -371,7 +373,7 @@ func _act(action: String) -> void:
 func _execute(action: String) -> void:
     if mode == "playing" and game.finished:
         return
-    if action in game.SWITCH_IDS:
+    if action in game.switch_ids():
         if mode != "playing" or action not in game.active_switch_ids() or (board.guide != "" and board.guide != action):
             return
         game.toggle_switch(action)
@@ -584,8 +586,9 @@ func _challenges() -> void:
     label("Диспетчерский журнал",Vector2(64,203),30,MUTED,700,590,HORIZONTAL_ALIGNMENT_LEFT)
     _challenge_card("daily",286,BLUE,"clock","Смена дня",ChallengeProgress.date_label(day) + "   ·   новая смена в 00:00 UTC",
         "Твой рекорд: %d очк." % challenge_book.daily_best(day) if challenge_book.daily_best(day) else "Поставь первый рекорд сегодня")
-    _challenge_card("endless",548,GREEN,"train","Без конца","Одна непрерывная смена. Поток растёт.",
+    _challenge_card("endless",548,GREEN,"train","Без конца","Станции и стрелки открываются по ходу.",
         "Рекорды: %d поездов   ·   %d очк." % [challenge_book.best_delivered(),challenge_book.best_run_score()] if challenge_book.best_delivered() else "Сколько поездов успеешь доставить?")
+    label(_endless_unlock_hint(),Vector2(360,809),25,MUTED,700,630)
     var stamps := mini(challenge_book.week_count(day),ChallengeProgress.WEEK_GOAL)
     label("Марка недели",Vector2(68,875),40,INK,800,590,HORIZONTAL_ALIGNMENT_LEFT)
     label("Сдай смену дня в любые три дня недели.",Vector2(68,942),28,INK,700,590,HORIZONTAL_ALIGNMENT_LEFT)
@@ -598,6 +601,13 @@ func _challenges() -> void:
             ring(pos,22,PAPER,2)
     label("В коллекции: %d" % challenge_book.badges(),Vector2(654,1045),27,MUTED,700,320,HORIZONTAL_ALIGNMENT_RIGHT)
     label("Пропуски не отнимают полученные марки.",Vector2(360,1167),25,MUTED,700,635)
+
+func _endless_unlock_hint() -> String:
+    var done := int(progress_data.completed)
+    for gate in [[3,"Экспресс"],[5,"Грузовой состав"],[7,"Пружинная стрелка"],[11,"Запас времени"],[15,"Пересадка"],[17,"Почтовый рейс"]]:
+        if done < int(gate[0]):
+            return "«%s»: пройди смену %d" % [gate[1],gate[0]]
+    return "Особые правила открыты — появятся по ходу игры."
 
 func _challenge_card(key: String, y: int, accent: Color, glyph: String, title: String, subtitle: String, record: String) -> void:
     var rect := Rect2(52,y,616,217)
@@ -687,12 +697,12 @@ func _hud() -> void:
         hint = "Время остановлено. Переводи стрелки!"
     elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
         hint = "Пути изменились! Проверь станции."
+    elif board.expansion_hint() != "":
+        hint = board.expansion_hint()
     elif mail >= 0:
         hint = "Нажми на конверт за +150 очков!" if DisplayServer.is_touchscreen_available() else "Конверт или F  ·  +150 очков"
     elif game.charge_until > game.elapsed:
         hint = "За серию получено стоп-время!"
-    elif board.expansion_hint() != "":
-        hint = board.expansion_hint()
     elif game.config.direct and not game.is_endless() and game.processed == 0:
         hint = "Боковые пути идут сразу к стрелкам 2 и 3."
     elif play_mode == "campaign" and selected_level in [3,5] and game.processed == 0:
@@ -716,7 +726,7 @@ func _hud() -> void:
     var wide := spread >= 350
     label(hint,Vector2(360,1134 if wide else 1051),29,INK,700,650)
     if wide and not DisplayServer.is_touchscreen_available():
-        label("1, 2, 3  —  стрелки      Пробел  —  стоп-время", Vector2(360,1195), 24, MUTED)
+        label("1–%d  —  стрелки      Пробел  —  стоп-время" % game.switch_ids().size(), Vector2(360,1195), 24, MUTED)
     draw_set_transform(origin + Vector2(-spread,headroom))
     _queue()
     draw_set_transform(origin + Vector2(spread,headroom))
@@ -736,14 +746,14 @@ func _sync_board_buttons() -> void:
     # Click geometry follows the eased camera every frame, including a tap
     # between game updates. Fixed junctions and locked paths have no hotspot.
     for key in buttons.keys():
-        if key in game.SWITCH_IDS or str(key).begins_with("stamp_"):
+        if str(key).begins_with("J") or str(key).begins_with("stamp_"):
             buttons.erase(key)
     for id in board.visible_switch_ids():
         if board.guide == "" or board.guide == id:
             buttons[id] = board.hit_rect(board.positions[id])
     var mail := game.pending_mail()
     if mail >= 0:
-        buttons["stamp_" + str(mail)] = board.hit_rect(Board.MAIL_POSITION)
+        buttons["stamp_" + str(mail)] = board.hit_rect(board.mail_position())
 
 func _queue() -> void:
     var upcoming := game.next_target()

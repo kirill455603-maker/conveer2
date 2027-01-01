@@ -76,8 +76,10 @@ func run() -> void:
         if ui.mode != "playing":
             break
         for t in ui.game.trains:
-            if t.to in ui.game.SWITCH_IDS and t.target in ui.game.routes[t.to]:
-                ui.game.switches[t.to] = 1 - ui.game.routes[t.to].find(t.target)
+            if t.to in ui.game.active_switch_ids():
+                var child: String = ui.game.child_for_target(t.to,t.target)
+                if child != "":
+                    ui.game.switches[t.to] = 1 - ui.game.routes[t.to].find(child)
         ui._process(0.04)
     expect(ui.mode == "result" and ui.game.finished and not ui.game.won and not ui._can_continue(), "only failure ends the run; no next-stage or extra-life continuation")
     var lost_score: int = ui.game.score
@@ -154,11 +156,18 @@ func dispatch(ui, delivered_goal := -1, miss_first := false) -> void:
                 var stops: Array = g.destinations(t)
                 if stops.size() == 1:
                     memory[t.id] = stops[0]
-                if not fork in g.SWITCH_IDS or fork in reserved:
+                if not fork in g.active_switch_ids() or fork in reserved:
                     continue
                 reserved.append(fork)
                 var desired := 0
-                if fork == "J1":
+                if g.is_endless():
+                    var target: String = stops[0] if not stops.is_empty() else memory.get(t.id,"")
+                    desired = g.routes[fork].find(g.child_for_target(fork,target))
+                    if desired < 0:
+                        continue
+                    if miss_first and t.id == 0:
+                        desired = 1-desired
+                elif fork == "J1":
                     desired = 0 if stops[0] in g.routes.J2 else 1
                 else:
                     if g.config.linked:

@@ -10,8 +10,12 @@ const RED := Color("#ec4245")
 const BLUE := Color("#2583df")
 const YELLOW := Color("#ffb51c")
 const GREEN := Color("#14ac7c")
-const TINT := {"RED": RED, "BLUE": BLUE, "YELLOW": YELLOW, "GREEN": GREEN}
-const SYMBOL := {"RED": "circle", "YELLOW": "triangle", "BLUE": "square", "GREEN": "diamond"}
+const PURPLE := Color("#884fc8")
+const ORANGE := Color("#df751d")
+const PINK := Color("#d65397")
+const TEAL := Color("#137c91")
+const TINT := {"RED": RED, "BLUE": BLUE, "YELLOW": YELLOW, "GREEN": GREEN, "PURPLE": PURPLE, "ORANGE": ORANGE, "PINK": PINK, "TEAL": TEAL}
+const SYMBOL := {"RED": "circle", "YELLOW": "triangle", "BLUE": "square", "GREEN": "diamond", "PURPLE": "pentagon", "ORANGE": "hexagon", "PINK": "star", "TEAL": "cross"}
 const FACE = preload("res://fonts/Manrope.ttf")
 var fonts := {}
 
@@ -73,6 +77,15 @@ func shape(kind: String, p: Vector2, r: float, fill: Color, outline: Color = INK
                 points.append(p + d * r * 1.24)
         "triangle":
             for d in [Vector2(0,-1.15), Vector2(1.12,0.84), Vector2(-1.12,0.84)]:
+                points.append(p + d * r)
+        "pentagon":
+            for i in range(5):
+                points.append(p + Vector2.UP.rotated(i * TAU / 5.0) * r * 1.03)
+        "hexagon":
+            for i in range(6):
+                points.append(p + Vector2.RIGHT.rotated(i * TAU / 6.0) * r * 1.04)
+        "cross":
+            for d in [Vector2(-0.36,-1),Vector2(0.36,-1),Vector2(0.36,-0.36),Vector2(1,-0.36),Vector2(1,0.36),Vector2(0.36,0.36),Vector2(0.36,1),Vector2(-0.36,1),Vector2(-0.36,0.36),Vector2(-1,0.36),Vector2(-1,-0.36),Vector2(-0.36,-0.36)]:
                 points.append(p + d * r)
         "star":
             for i in range(10):

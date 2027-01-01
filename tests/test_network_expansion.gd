@@ -19,22 +19,20 @@ func _dispatch(game: Game) -> void:
     var reserved := []
     for train in game.trains:
         var fork: String = train.to
-        if fork not in game.SWITCH_IDS or fork in reserved:
+        if fork not in game.active_switch_ids() or fork in reserved:
             continue
         reserved.append(fork)
         var stops: Array = game.destinations(train)
         var desired := -1
-        if fork == "J1" and not stops.is_empty():
-            desired = 0 if stops[0] in game.routes.J2 else 1
-        elif not stops.is_empty():
-            desired = game.routes[fork].find(stops[0])
+        if not stops.is_empty():
+            desired = game.routes[fork].find(game.child_for_target(fork, stops[0]))
         if desired >= 0 and game.switches[fork] != desired:
             game.toggle_switch(fork)
 
 func _play(game: Game, seed_value: int, step: int) -> void:
     game.reset_endless(seed_value)
     expect(game.network_stage() == 1, "starts with smallest network")
-    expect(game.active_station_ids() == game.routes.J2, "start only two connected destinations")
+    expect(game.active_station_ids() == game.config.order.slice(0,2), "start only two connected destinations")
     expect(game.active_entry_ids() == ["SPAWN"], "start only central incoming line")
     expect(game.active_switch_ids() == ["J2"], "unnecessary switches inactive")
     var order: Array = game.active_station_ids()
@@ -56,7 +54,7 @@ func _play(game: Game, seed_value: int, step: int) -> void:
     var prev_stage := 1
     var seen_entries := {}
     var seen_stations := {}
-    var counts := [[2,1,1],[3,1,2],[4,1,3],[4,2,3],[4,3,3]]
+    var counts := [[2,1,1],[3,1,2],[4,1,3],[4,2,3],[4,3,3],[5,3,4],[6,3,5],[7,3,6],[8,3,7]]
     for tick in range(120000):
         if game.finished or game.delivered >= 150:
             break
@@ -72,7 +70,7 @@ func _play(game: Game, seed_value: int, step: int) -> void:
             valid = valid and [station_ids.size(),entry_ids.size(),switch_ids.size()] == counts[stage-1]
             if stage == 2:
                 game.toggle_switch("J3")
-                valid = valid and game.switches.J3 == 0 and game.outbound("J3") in station_ids
+                valid = valid and game.switches.J3 == 0 and game.child_for_target("J3", station_ids[2]) == game.outbound("J3")
             prev_stage = stage
         var upcoming: int = game.preview_count()
         valid = valid and upcoming == game.wave.size()-game.next_spawn and upcoming > 0
@@ -94,11 +92,11 @@ func _play(game: Game, seed_value: int, step: int) -> void:
     delivered += game.delivered
     expect(game.delivered >= 150 and not game.finished and not game.won and game.mistakes == 0,"seed %d stage %d completed continuous route" % [seed_value,game.network_stage()])
     expect(valid, "network reveals before previews/traffic, active path identity unchanged")
-    expect(seen_stations.size() == 4 and seen_entries.size() == 3, "new stations and side paths used in play")
-    expect(announcements.size() == 4, "four live expansion notifications")
-    if announcements.size() == 4:
-        for i in range(4):
-            expect(announcements[i].stage == i+2 and announcements[i].spawned == [8,16,24,40][i], "expansion at monotonic traffic boundary")
+    expect(seen_stations.size() == 8 and seen_entries.size() == 3, "new stations and side paths used in play")
+    expect(announcements.size() == Game.NETWORK_THRESHOLDS.size(), "eight live expansion notifications")
+    if announcements.size() == Game.NETWORK_THRESHOLDS.size():
+        for i in range(Game.NETWORK_THRESHOLDS.size()):
+            expect(announcements[i].stage == i+2 and announcements[i].spawned == Game.NETWORK_THRESHOLDS[i], "expansion at monotonic traffic boundary")
             expect(announcements[i].upcoming_eta >= Game.WARNING_TIME, "reveal before new route's warning")
 
 func run() -> void:

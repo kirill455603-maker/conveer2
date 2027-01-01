@@ -16,7 +16,12 @@ const ENDLESS_MAX_STAGE := 8
 const ENDLESS_TRAINS_PER_STAGE := 12
 # Reveal each extension on the last departure of the previous network. The
 # next scheduled train is then >=WARNING_TIME away; no hidden targets in queue.
-const NETWORK_THRESHOLDS := [8, 16, 24, 40]
+const NETWORK_THRESHOLDS := [8, 16, 24, 40, 56, 72, 88, 104]
+# Mechanics are introduced gradually, only after completion of their campaign lesson.
+const ENDLESS_MECHANICS := {
+    "express": [2,3], "cargo": [3,5], "spring": [4,7],
+    "reserve": [5,11], "transfer": [6,15], "mail": [7,17]
+}
 
 # Incoming lines are keyed by origin. Outbound tracks are keyed by destination.
 var positions: Dictionary
@@ -56,8 +61,15 @@ var _endless_bag: Array[String] = []
 var _endless_last_target := ""
 var _endless_at := 0.0
 var _endless_crossings := {}
+var _visible_stations: Array[String] = []
+var _visible_entries: Array[String] = []
+var _visible_switches: Array[String] = []
+var _visible_tracks: Array[String] = []
 
 func _build_tracks(order: Array) -> void:
+    if is_endless():
+        _build_endless_tracks(order)
+        return
     var layout: Array = LevelData.MAPS[config.map]
     positions = {"J1":layout[0], "J2":layout[1], "J3":layout[2]}
     positions.SPAWN = Vector2(positions.J1.x, 966)
@@ -67,6 +79,53 @@ func _build_tracks(order: Array) -> void:
     for i in range(order.size()):
         positions[order[i]] = Vector2(90 + i * 180, layout[3][i])
     tracks = make_paths(positions)
+
+# Each pair starts as a continuous line with a fixed, invisible junction. The
+# second terminal is revealed later without rebuilding or moving existing rails.
+func _build_endless_tracks(order: Array) -> void:
+    positions = {
+        "J1": Vector2(360,805), "J2": Vector2(180,660), "J3": Vector2(540,660),
+        "SPAWN": Vector2(360,966), "WEST": Vector2(79,912), "EAST": Vector2(641,912)
+    }
+    routes = {"J1":["J2","J3"], "J2":["J4","J5"], "J3":["J6","J7"]}
+    for i in range(4):
+        var pair := "J%d" % (4+i)
+        positions[pair] = Vector2(90+180*i,515)
+        positions[order[i]] = Vector2(50+180*i,310)
+        positions[order[i+4]] = Vector2(130+180*i,390)
+        routes[pair] = [order[i],order[i+4]]
+    tracks = make_paths(positions)
+
+func station_ids() -> Array[String]:
+    var ids: Array[String] = []
+    ids.assign(config.order)
+    return ids
+
+func switch_ids() -> Array[String]:
+    var ids: Array[String] = []
+    ids.assign(routes.keys())
+    return ids
+
+func _route_to_target(id: String, target: String) -> Array[String]:
+    var result: Array[String] = []
+    if id == target:
+        result.append(id)
+        return result
+    if not routes.has(id):
+        return result
+    for child: String in routes[id]:
+        result = _route_to_target(child,target)
+        if not result.is_empty():
+            result.push_front(id)
+            return result
+    return result
+
+# The immediate outgoing track which leads to a station in the current network.
+func child_for_target(id: String, target: String) -> String:
+    if is_endless() and target not in _visible_stations:
+        return ""
+    var path := _route_to_target(id,target)
+    return path[1] if path.size() >= 2 else ""
 
 func edge(train: Dictionary) -> String:
     return train.from if config.entries.has(train.from) else train.to
@@ -83,7 +142,7 @@ func make_paths(nodes: Dictionary) -> Dictionary:
             var diagonal := Vector2(signf(b.x-a.x),-1)*inset
             var bend := a.lerp(Vector2(a.x,b.y),0.58) if config.direct else b - diagonal
             paths[entry] = Route.new([a,bend,b],44)
-    for id in SWITCH_IDS:
+    for id in switch_ids():
         var a: Vector2 = nodes[id]
         for target in routes[id]:
             var b: Vector2 = nodes[target]
@@ -122,7 +181,9 @@ func reset_challenge(layout: Dictionary) -> void:
     if not is_endless():
         _space_arrivals()
     trains.clear()
-    switches = {"J1": 0, "J2": 0, "J3": 0}
+    switches.clear()
+    for id in switch_ids():
+        switches[id] = 0
     if config.linked:
         switches.J3 = 1
     swapped = false
@@ -147,10 +208,11 @@ func reset_challenge(layout: Dictionary) -> void:
     fatal_target = ""
     if is_endless():
         _endless_rng.seed = int(config.seed)
+        _reveal_endless_network()
         _refill_endless()
 
-func reset_endless(seed_value: int) -> void:
-    reset_challenge(LevelData.build_endless(seed_value))
+func reset_endless(seed_value: int, completed_campaign: int = LevelData.MAX_LEVELS) -> void:
+    reset_challenge(LevelData.build_endless(seed_value, completed_campaign))
 
 func is_endless() -> bool:
     return config.get("continuous", false)
@@ -158,45 +220,49 @@ func is_endless() -> bool:
 func network_stage() -> int:
     return _network_stage if is_endless() else NETWORK_THRESHOLDS.size()+1
 
+# Recompute the revealed tree only at expansion boundaries. Views stay detached
+# and a one-exit node has no switch control until its second route appears.
+func _reveal_endless_network() -> void:
+    var count := mini(4,_network_stage+1) + maxi(0,_network_stage-5)
+    _visible_stations.assign(config.order.slice(0,count))
+    _visible_entries.assign(["SPAWN"])
+    if _network_stage >= 4:
+        _visible_entries.append("WEST")
+    if _network_stage >= 5:
+        _visible_entries.append("EAST")
+    _visible_tracks.assign(_visible_entries)
+    for station in _visible_stations:
+        var path := _route_to_target("J1",station)
+        for id in path.slice(1):
+            if id not in _visible_tracks:
+                _visible_tracks.append(id)
+    _visible_switches.clear()
+    for id in switch_ids():
+        var visible_children := 0
+        for child in routes[id]:
+            if child in _visible_tracks:
+                visible_children += 1
+        if visible_children >= 2:
+            _visible_switches.append(id)
+
 func active_station_ids() -> Array[String]:
-    var result: Array[String] = []
-    if not is_endless():
-        return STATIONS.duplicate()
-    result.assign(config.order.slice(0, mini(4, _network_stage + 1)))
-    return result
+    return _visible_stations.duplicate() if is_endless() else STATIONS.duplicate()
 
 func active_entry_ids() -> Array[String]:
+    if is_endless():
+        return _visible_entries.duplicate()
     var result: Array[String] = []
-    if not is_endless():
-        result.assign(config.entries.keys())
-    else:
-        result.assign(["SPAWN"])
-        if _network_stage >= 4:
-            result.append("WEST")
-        if _network_stage >= 5:
-            result.append("EAST")
+    result.assign(config.entries.keys())
     return result
 
 func active_switch_ids() -> Array[String]:
-    if not is_endless() or _network_stage >= 3:
-        return SWITCH_IDS.duplicate()
-    var result: Array[String] = ["J2"]
-    if _network_stage >= 2:
-        result.push_front("J1")
-    return result
+    return _visible_switches.duplicate() if is_endless() else SWITCH_IDS.duplicate()
 
-# Path keys include the rail leaving a fixed junction, even if its second
-# exit and the corresponding interactive switch are still hidden.
 func active_track_ids() -> Array[String]:
-    if not is_endless():
-        var result: Array[String] = []
-        result.assign(tracks.keys())
-        return result
-    var result := active_entry_ids()
-    result.append("J2")
-    if _network_stage >= 2:
-        result.append("J3")
-    result.append_array(active_station_ids())
+    if is_endless():
+        return _visible_tracks.duplicate()
+    var result: Array[String] = []
+    result.assign(tracks.keys())
     return result
 
 func preview_count() -> int:
@@ -212,11 +278,37 @@ func _endless_stage(ordinal: int) -> int:
 func difficulty_stage() -> int:
     return _endless_stage(spawned_count()-1) if is_endless() else 1
 
+func _endless_mechanics_at(tier: int) -> Array[String]:
+    var result: Array[String] = []
+    for key: String in ENDLESS_MECHANICS:
+        var rule: Array = ENDLESS_MECHANICS[key]
+        if tier >= rule[0] and int(config.get("campaign_completed",0)) >= rule[1]:
+            result.append(key)
+    return result
+
+func endless_mechanics() -> Array[String]:
+    return _endless_mechanics_at(_endless_stage(spawned_count())) if is_endless() else []
+
+func _transfer_pair(target: String) -> Array[String]:
+    var branch := child_for_target("J1",target)
+    var pair: Array[String] = []
+    # The actual target is kept in stable map order with one valid alternative
+    # beneath the same first fork. No internal node ever becomes a train icon.
+    for candidate in _visible_stations:
+        if candidate != target and child_for_target("J1",candidate) == branch:
+            pair.assign([target,candidate])
+            if _visible_stations.find(target) > _visible_stations.find(candidate):
+                pair.reverse()
+            return pair
+    pair.append(target)
+    return pair
+
 # Preserve departure/decision spacing across the whole run, including at the
 # station end of an edge: two trains of different speeds must not catch up.
 func _append_endless() -> void:
     var ordinal := _wave_offset + wave.size()
     var stage := _endless_stage(ordinal)
+    var mechanics := _endless_mechanics_at(stage)
     if _endless_bag.is_empty():
         _endless_bag = active_station_ids()
     var pick := _endless_rng.randi_range(0, _endless_bag.size()-1)
@@ -225,29 +317,30 @@ func _append_endless() -> void:
     var target := _endless_bag.pop_at(pick) as String
     _endless_last_target = target
     var kind := "local"
-    if stage >= 2 and ordinal % (6 if stage < 5 else 4) == 2:
+    if "express" in mechanics and ordinal % (6 if stage < 5 else 4) == 2:
         kind = "express"
-    elif stage >= 3 and ordinal % 5 == 1:
+    elif "cargo" in mechanics and ordinal % 5 == 1:
         kind = "cargo"
     var speed := 154.0 + (stage - 1) * 7.0
     if kind == "express":
         speed += 43.0
     elif kind == "cargo":
         speed -= 25.0
-    var branch := "J2" if target in routes.J2 else "J3"
-    var dual := stage >= 4 and ordinal % 4 == 0
+    var branch := child_for_target("J1",target)
+    var dual := "transfer" in mechanics and ordinal % 4 == 0
     var entry := "SPAWN"
     if not dual and ordinal % (4 if stage == 1 else 3) != 0:
         var side := "WEST" if branch == "J2" else "EAST"
-        if side in active_entry_ids():
+        if side in _visible_entries:
             entry = side
     var travel: float = tracks[entry].length / speed
     var timings := {"entry_"+entry: 0.0}
-    if entry == "SPAWN":
-        timings.J1 = travel
-        travel += tracks[branch].length / speed
-    timings[branch] = travel
-    timings[target] = travel + tracks[target].length / speed
+    var path := _route_to_target(config.entries[entry],target)
+    for i in range(path.size()):
+        var node := path[i]
+        timings[node] = travel
+        if i+1 < path.size():
+            travel += tracks[path[i+1]].length / speed
     var interval := 3.8 - 0.23 * (stage - 1)
     var departure := 1.1 if ordinal == 0 else _endless_at + interval
     for node in timings:
@@ -258,7 +351,8 @@ func _append_endless() -> void:
         _endless_crossings[node] = departure + float(timings[node])
     wave.append({
         "at": departure, "target": target, "speed": speed, "kind": kind,
-        "transfer": dual, "entry": entry, "mail": stage >= 5 and ordinal % 5 == 3
+        "transfer": dual, "entry": entry, "spring": "spring" in mechanics,
+        "mail": "mail" in mechanics and ordinal % 5 == 3
     })
 
 func _refill_endless() -> void:
@@ -272,6 +366,8 @@ func _refill_endless() -> void:
     while _network_stage <= NETWORK_THRESHOLDS.size() and _wave_offset >= NETWORK_THRESHOLDS[_network_stage-1]:
         _network_stage += 1
         _endless_bag.clear()
+    if _network_stage != previous_stage:
+        _reveal_endless_network()
     # Do not generate any train into an unrevealed network. The previous
     # timetable can shorten near the extension; its next departure never vanishes.
     while wave.size() < ENDLESS_LOOKAHEAD:
@@ -325,6 +421,8 @@ func destinations(train: Dictionary) -> Array:
     if in_tunnel(train):
         return []
     if train.to == "J1" and train.get("transfer", false):
+        if is_endless():
+            return _transfer_pair(train.target)
         return routes.J2 if train.target in routes.J2 else routes.J3
     return [train.target]
 
@@ -332,6 +430,8 @@ func preview(index: int) -> Array:
     var spec := wave[index]
     if not spec.transfer:
         return [spec.target]
+    if is_endless():
+        return _transfer_pair(spec.target)
     var pair: Array = routes.J2 if spec.target in routes.J2 else routes.J3
     if config.swap and not swapped and index >= LevelData.SWAP_AFTER:
         pair = pair.duplicate()
@@ -427,7 +527,8 @@ func advance(delta: float) -> void:
             "target": str(spec["target"]),
             "speed": float(spec["speed"]),
             "kind": str(spec["kind"]),
-            "transfer": spec.transfer, "mail": spec.mail, "stamped": spec.get("stamped",false)
+            "transfer": spec.transfer, "spring": spec.get("spring",false),
+            "mail": spec.mail, "stamped": spec.get("stamped",false)
         })
         next_spawn += 1
     if is_endless() and next_spawn > 0:
@@ -466,7 +567,7 @@ func _move_train(train: Dictionary, dt: float) -> bool:
             return true
         distance_left -= remaining
         var arrived: String = str(train["to"])
-        if STATIONS.has(arrived):
+        if not routes.has(arrived):
             processed += 1
             if arrived == str(train["target"]):
                 delivered += 1
@@ -476,7 +577,8 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 if train.get("stamped", false):
                     earned += 150
                     mail_count += 1
-                if config.reserve and combo % 5 == 0 and holds < 2:
+                var reserve: bool = "reserve" in endless_mechanics() if is_endless() else config.reserve
+                if reserve and combo % 5 == 0 and holds < 2:
                     holds += 1
                     charge_until = elapsed + 1.5
                 score += earned
@@ -492,7 +594,10 @@ func _move_train(train: Dictionary, dt: float) -> bool:
             return false
         train["from"] = arrived
         train["to"] = outbound(arrived)
-        if config.spring and arrived == "J1":
+        # An already-departed train keeps its original rule at an endless
+        # unlock; only new eligible trains restore J1 *after* taking their path.
+        var spring: bool = train.get("spring",false) if is_endless() else config.spring
+        if spring and arrived == "J1":
             switches.J1 = 0
         train["progress"] = 0.0
     return true

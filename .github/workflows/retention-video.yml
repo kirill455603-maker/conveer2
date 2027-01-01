@@ -17,7 +17,7 @@ jobs:
   capture:
     name: Record actual Godot scene
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     container:
       image: barichello/godot-ci:4.8
     env:
@@ -43,39 +43,39 @@ jobs:
         run: |
           set -euo pipefail
           xvfb-run -a -s '-screen 0 1280x1440x24 -nolisten tcp' \
-            timeout 420s godot --path . --rendering-method gl_compatibility \
+            timeout 600s godot --path . --rendering-method gl_compatibility \
               --display-driver x11 --audio-driver Dummy \
               --resolution 720x1280 --fixed-fps 15 --disable-vsync \
               --write-movie build/capture/gameplay.avi -s res://tests/capture_endless.gd \
               2>&1 | tee build/capture/recording.log
           grep -q '^CAPTURE_OK:' build/capture/recording.log
-          if grep -q 'CAPTURE_FAIL:' build/capture/recording.log; then exit 1; fi
+          if grep -Eq 'CAPTURE_FAIL:|CAPTURE_HEADLESS:' build/capture/recording.log; then exit 1; fi
           test -s build/capture/gameplay.avi
-          test "$(grep -c '^CAPTURE_REVEAL' build/capture/recording.log)" -eq 5
-          test "$(grep -c '^CAPTURE_CAMERA' build/capture/recording.log)" -eq 5
+          test "$(grep -c '^CAPTURE_REVEAL' build/capture/recording.log)" -eq 9
+          test "$(grep -c '^CAPTURE_CAMERA' build/capture/recording.log)" -eq 9
       - name: Encode portable portrait MP4
         shell: bash
         run: |
           set -euo pipefail
           source_duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 build/capture/gameplay.avi)"
-          factor="$(awk -v d="$source_duration" 'BEGIN {if (d <= 0) exit 1; printf "%.8f",55/d}')"
+          factor="$(awk -v d="$source_duration" 'BEGIN {if (d <= 0) exit 1; printf "%.8f",65/d}')"
           ffmpeg -y -hide_banner -loglevel warning -i build/capture/gameplay.avi \
-            -vf "setpts=${factor}*PTS,fps=30,scale=540:960:flags=lanczos" -an -c:v libx264 -preset fast -crf 20 -maxrate 2200k -bufsize 4400k \
+            -vf "setpts=${factor}*PTS,fps=30,scale=540:960:flags=lanczos" -an -c:v libx264 -preset fast -crf 21 -maxrate 550k -bufsize 750k \
             -pix_fmt yuv420p -movflags +faststart build/capture/conveer2-endless.mp4
           ffprobe -v error -show_entries stream=codec_name,width,height -show_entries format=duration,size \
             -of default=nw=1 build/capture/conveer2-endless.mp4
-          test "$(wc -c < build/capture/conveer2-endless.mp4)" -lt 20971520
+          test "$(wc -c < build/capture/conveer2-endless.mp4)" -lt 5242880
           ffprobe -v error -show_entries format=duration -of csv=p=0 \
-            build/capture/conveer2-endless.mp4 | awk '{exit !($1 >= 45 && $1 <= 60)}'
+            build/capture/conveer2-endless.mp4 | awk '{exit !($1 >= 55 && $1 <= 75)}'
       - name: Save actual stage screenshots for review
         shell: bash
         run: |
           set -euo pipefail
-          for stage in 1 2 3 4 5; do
-            at="$(awk -v stage="$stage" '$1=="CAPTURE_CAMERA" && $2=="stage="stage {print substr($3,3)}' build/capture/recording.log)"
+          for stage in 1 2 3 4 5 6 7 8 9; do
+            at="$(awk -v stage="$stage" '$1=="CAPTURE_CAMERA" && $2=="stage="stage {for (i=3;i<=NF;i++) if ($i ~ /^video_t=/) print substr($i,9)}' build/capture/recording.log)"
             test -n "$at"
-            # Capture just after camera settling, allowing the two menu holds.
-            at="$(awk -v t="$at" 'BEGIN {printf "%.3f", t+5.6}')"
+            # Capture the actual video frame time from Godot, after the camera settles.
+            at="$(awk -v t="$at" 'BEGIN {printf "%.3f", t+0.2}')"
             ffmpeg -y -hide_banner -loglevel warning -ss "$at" -i build/capture/gameplay.avi \
               -frames:v 1 -vf 'scale=540:960:flags=lanczos' -update 1 "build/capture/stage-$stage.png"
             test -s "build/capture/stage-$stage.png"

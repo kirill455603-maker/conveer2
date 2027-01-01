@@ -24,15 +24,13 @@ func _dispatch(game: Game) -> void:
     var reserved := []
     for train in game.trains:
         var fork: String = train.to
-        if fork not in game.SWITCH_IDS or fork in reserved:
+        if fork not in game.active_switch_ids() or fork in reserved:
             continue
         reserved.append(fork)
         var stops: Array = game.destinations(train)
         var desired := -1
-        if fork == "J1" and not stops.is_empty():
-            desired = 0 if stops[0] in game.routes.J2 else 1
-        elif not stops.is_empty():
-            desired = game.routes[fork].find(stops[0])
+        if not stops.is_empty():
+            desired = game.routes[fork].find(game.child_for_target(fork, stops[0]))
         if desired >= 0 and game.switches[fork] != desired:
             game.toggle_switch(fork)
     # Optional postal reward responds to current train id, not rotating timetable index.

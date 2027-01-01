@@ -20,6 +20,10 @@ var reveal_age := 10.0
 var reveal_nodes: Array[String] = []
 var prior_nodes: Array[String] = []
 const MAIL_POSITION := Vector2(360,435)
+var mechanics_seen: Array[String] = []
+var mechanic_hint := ""
+var mechanic_age := 10.0
+const MECHANIC_HINTS := {"express":"Экспресс: быстрее обычного поезда.","cargo":"Грузовой состав: движется медленнее.","spring":"Стрелка 1 возвращается влево после проезда новых поездов.","reserve":"Серия из 5 рейсов возвращает стоп-время.","transfer":"Два знака: один останется после первой стрелки.","mail":"Почтовый рейс: нажми на конверт."}
 
 func _init(model: RailGame) -> void:
     mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -35,10 +39,11 @@ func layout(extra: float) -> void:
     spread = extra
     positions = game.positions.duplicate()
     for id in positions:
-        positions[id].x = 360 + (positions[id].x - 360) * (1.0 + spread / 300)
+        positions[id].x = 360 + (positions[id].x - 360) * (1.0 + spread / (420.0 if game.is_endless() else 300.0))
     # Keep the terminal tracks diagonal at maximum width.
-    for id in ["J2", "J3"]:
-        positions[id].y += maxf(0, spread * 0.3 - 115)
+    if not game.is_endless():
+        for id in ["J2", "J3"]:
+            positions[id].y += maxf(0, spread * 0.3 - 115)
     paths = game.make_paths(positions) if spread else game.tracks
     queue_redraw()
 
@@ -57,7 +62,15 @@ func reset() -> void:
     effects.clear()
     guide = ""
     swap_age = 2.0
-    for id in game.SWITCH_IDS:
+    angles.clear()
+    last_route.clear()
+    ripples.clear()
+    mechanics_seen.clear()
+    if game.is_endless():
+        mechanics_seen.assign(game.endless_mechanics())
+    mechanic_hint = ""
+    mechanic_age = 10.0
+    for id in game.switch_ids():
         angles[id] = _direction(id)
         last_route[id] = game.outbound(id)
         ripples[id] = 1.0
@@ -127,8 +140,8 @@ func _on_network_expanded(stage: int) -> void:
     prior_nodes = nodes
     reveal_age = 0.0
     # Retain legibility at 320px and room for entrance warning rings.
-    # Start at the campaign's safe scale and ease out 6% as the map fills.
-    camera_target = 1.0 - clampi(stage - 1,0,4) * ZOOM_STEP
+    # Start at the campaign's safe scale and ease out up to 12% as the map fills.
+    camera_target = 1.0 - clampi(stage - 1,0,8) * ZOOM_STEP
     queue_redraw()
 
 func project_point(local_point: Vector2) -> Vector2:
@@ -136,19 +149,24 @@ func project_point(local_point: Vector2) -> Vector2:
     # Read the actual CanvasItem transform; never duplicate camera mathematics.
     return get_transform() * local_point - position
 
+func mail_position() -> Vector2:
+    return Vector2(360,675) if game.is_endless() else MAIL_POSITION
+
 func hit_rect(center: Vector2, radius: float = 62.0) -> Rect2:
     var projected := project_point(center)
     var half := Vector2.ONE * radius * scale.x
     return Rect2(projected - half, 2.0 * half)
 
 func expansion_hint() -> String:
-    if reveal_age >= 2.8 or not game.is_endless():
+    if not game.is_endless():
         return ""
-    if "WEST" in reveal_nodes:
-        return "Открыт новый вход слева!"
-    if "EAST" in reveal_nodes:
-        return "Открыт новый вход справа!"
-    return "Открыта новая станция. Сверяй фигуры!"
+    if reveal_age < 2.8 and (reveal_age < 1.4 or mechanic_age >= 4.0):
+        if "WEST" in reveal_nodes:
+            return "Открыт новый вход слева!"
+        if "EAST" in reveal_nodes:
+            return "Открыт новый вход справа!"
+        return "Открыта новая станция. Сверяй фигуры!"
+    return mechanic_hint if mechanic_age < 4.0 else ""
 
 func _direction(id: String) -> float:
     return paths[game.outbound(id)].angle(0)
@@ -160,10 +178,19 @@ func update_board(dt: float) -> void:
     clock += dt
     swap_age += dt
     reveal_age += dt
+    mechanic_age += dt
+    if game.is_endless():
+        var current: Array[String] = game.endless_mechanics()
+        for key in current:
+            if key not in mechanics_seen:
+                mechanic_hint = MECHANIC_HINTS.get(key, "")
+                mechanic_age = 0.0
+                break
+        mechanics_seen.assign(current)
     if game.is_endless() and not is_equal_approx(scale.x,camera_target):
         var zoom := lerpf(scale.x,camera_target,1.0-exp(-dt*5.0))
         scale = Vector2.ONE * (camera_target if absf(zoom-camera_target) < 0.0001 else zoom)
-    for id in game.SWITCH_IDS:
+    for id in game.switch_ids():
         if last_route[id] != game.outbound(id):
             last_route[id] = game.outbound(id)
             ripples[id] = 0.0
@@ -205,10 +232,20 @@ func _draw() -> void:
         disk(mid,25,BLUE)
         arrow(mid+Vector2(0,-8),Vector2.LEFT,11,PAPER,4)
         arrow(mid+Vector2(0,8),Vector2.RIGHT,11,PAPER,4)
-    if game.config.spring:
-        var mark: Vector2 = positions.J1 + Vector2(0,-79)
-        disk(mark,25,BLUE)
-        icon("retry",mark,PAPER)
+    var spring_visible := bool(game.config.spring)
+    var spring_active := spring_visible
+    if game.is_endless():
+        spring_visible = "spring" in game.endless_mechanics()
+        spring_active = false
+        var leading := -1.0
+        for train in game.trains:
+            if train.to == "J1" and float(train.progress)>leading:
+                leading = float(train.progress)
+                spring_active = bool(train.get("spring",false))
+    if spring_visible:
+        var mark: Vector2 = positions.J1 + (Vector2(84,0) if game.is_endless() else Vector2(0,-79))
+        disk(mark,25,BLUE if spring_active else FAINT)
+        icon("retry",mark,PAPER if spring_active else MUTED)
     if game.config.tunnel:
         for id in ["J2","J3"]:
             var path = paths[id]
@@ -235,7 +272,7 @@ func _draw() -> void:
     # A vertex without a routing choice is ordinary rail, with no dot or
     # other switch marker. Numbering remains stable when new forks appear.
     for id in visible_switch_ids():
-        var i: int = game.SWITCH_IDS.find(id)
+        var i: int = game.switch_ids().find(id)
         var p: Vector2 = positions[id]
         if ripples[id] < 1:
             var t: float = ripples[id]
@@ -247,19 +284,21 @@ func _draw() -> void:
         disk(p, 43, INK)
         disk(p, 36, Color.WHITE)
         arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
-        label(str(i+1), p + Vector2(61 if id == "J3" else -61, 0), 25, MUTED, 800)
+        var label_x := 61 if id in ["J3","J4","J6"] else -61
+        label(str(i+1), p + Vector2(label_x, 0), 25, MUTED, 800)
     if reveal_age < 1.3:
         var t := clampf(reveal_age/1.3,0.0,1.0)
         for id in reveal_nodes:
             var p: Vector2 = positions[id]
-            var radius := 43.0 if id in game.STATIONS else 49.0
+            var radius := 43.0 if id in game.station_ids() else 49.0
             ring(p,radius+16.0*t,Color(BLUE,0.65*(1.0-t)),4)
     for train in game.trains:
         _train(train)
     if game.pending_mail() >= 0:
-        ring(MAIL_POSITION,53+4*sin(clock*7),YELLOW,5)
-        disk(MAIL_POSITION,46,INK)
-        envelope(MAIL_POSITION,YELLOW)
+        var mail_pos := mail_position()
+        ring(mail_pos,53+4*sin(clock*7),YELLOW,5)
+        disk(mail_pos,46,INK)
+        envelope(mail_pos,YELLOW)
     for fx in effects:
         var p: Vector2 = positions[fx.station]
         var color: Color = GREEN.darkened(0.25) if fx.points else RED

@@ -4,19 +4,26 @@ extends SceneTree
 ## The exported footage is sped up in FFmpeg to fit the complete network reveal.
 const SCENE = preload("res://scenes/main.tscn")
 const FPS := 15
-const EXPECTED_COUNTS := [[2,1,1],[3,1,2],[4,1,3],[4,2,3],[4,3,3]]
-const REVEAL_SPAWNED := [0,8,16,24,40]
+const EXPECTED_COUNTS := [[2,1,1],[3,1,2],[4,1,3],[4,2,3],[4,3,3],
+    [5,3,4],[6,3,5],[7,3,6],[8,3,7]]
+const REVEAL_SPAWNED := [0,8,16,24,40,56,72,88,104]
+const MIN_DELIVERIES := 120
 const CAPTIONS := [
     "Ускоренная запись · 2 станции, один путь",
     "Ускоренная запись · Открылась третья станция",
     "Ускоренная запись · Все четыре станции",
     "Ускоренная запись · Новый боковой путь",
-    "Ускоренная запись · Вся сеть открыта"
+    "Ускоренная запись · Три входа",
+    "Ускоренная запись · Пятая станция",
+    "Ускоренная запись · Шестая станция",
+    "Ускоренная запись · Седьмая станция",
+    "Ускоренная запись · Восемь станций"
 ]
 var ui
 var captions: Label
 var arrivals := {}
 var seen_entries := {}
+var used_switches := {}
 var camera_settled := {}
 var observed_stages: Array[int] = []
 
@@ -31,8 +38,15 @@ func _capture() -> void:
     root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
     ui = SCENE.instantiate()
     root.add_child(ui)
+    # CI creates a fresh profile: this is a genuine novice-mode run, so no
+    # express/cargo/transfer/mail mechanics are silently granted for recording.
+    if int(ui.progress_data.completed) != 0:
+        _fail("Recording requires a fresh campaign profile without unlocked mechanics")
+        return
+    if DisplayServer.get_name().to_lower() == "headless":
+        print("CAPTURE_HEADLESS: no rendered pixels; normal menu actions replace mouse input")
     _make_caption()
-    _caption("Без конца · Путь от двух станций до целой сети")
+    _caption("Без конца · От двух до восьми станций")
     await _wait(2.5)
     if not await _click("challenges","challenges"):
         return
@@ -43,7 +57,10 @@ func _capture() -> void:
     if ui.play_mode != "endless" or not game.is_endless():
         _fail("Endless menu must start a continuous run")
         return
-    print("CAPTURE_SEED: ", ui.challenge_seed)
+    if int(game.config.get("campaign_completed",-1)) != 0:
+        _fail("Endless play must inherit the novice campaign eligibility")
+        return
+    print("CAPTURE_SEED: ", ui.challenge_seed, " campaign_completed=0")
     game.arrival.connect(_arrival)
     var attempt: int = ui.attempt_id
     var previous_stage := 0
@@ -52,7 +69,7 @@ func _capture() -> void:
     var previous_elapsed := -1.0
     var previous_delivered := 0
     var completed := false
-    for frame in range(FPS*260):
+    for frame in range(FPS*460):
         if ui.mode != "playing" or ui.play_mode != "endless" or ui.attempt_id != attempt or game.finished or game.won:
             _fail("One uninterrupted endless attempt required (screen=%s, delivered=%d, reason=%s)" % [ui.mode,game.delivered,game.failure_reason])
             return
@@ -62,10 +79,13 @@ func _capture() -> void:
         previous_elapsed = game.elapsed
         previous_delivered = game.delivered
         var stage: int = game.network_stage()
-        if stage < 1 or stage > 5:
+        if stage < 1 or stage > EXPECTED_COUNTS.size():
             _fail("Unknown network stage %d" % stage)
             return
         var counts := [game.active_station_ids().size(),game.active_entry_ids().size(),game.active_switch_ids().size()]
+        if not game.endless_mechanics().is_empty():
+            _fail("Novice capture introduced gated campaign mechanics")
+            return
         if counts != EXPECTED_COUNTS[stage-1] or game.preview_count() <= 0:
             _fail("Network/preview mismatch at stage %d: %s" % [stage,str(counts)])
             return
@@ -92,20 +112,26 @@ func _capture() -> void:
                 _fail("Camera did not reach stage %d scale %.3f (actual %.4f)" % [stage,target_camera,camera])
                 return
             camera_settled[stage] = camera
-            print("CAPTURE_CAMERA stage=%d t=%.2f scale=%.4f target=%.4f" % [stage,game.elapsed,camera,target_camera])
+            print("CAPTURE_CAMERA stage=%d t=%.2f scale=%.4f target=%.4f video_t=%.3f" % [
+                stage,game.elapsed,camera,target_camera,float(Engine.get_process_frames())/FPS
+            ])
         for train in game.trains:
             if train.from in game.active_entry_ids():
                 seen_entries[train.from] = true
-        _route_once()
-        if stage == 5 and game.delivered >= 46 and seen_entries.size() == 3 and arrivals.size() == 4 and camera_settled.size() == 5 and game.elapsed-stage_started >= 8.0:
+        if not _route_once():
+            return
+        if stage == EXPECTED_COUNTS.size() and game.delivered >= MIN_DELIVERIES \
+                and seen_entries.size() == 3 and arrivals.size() == 8 and used_switches.size() == 7 \
+                and camera_settled.size() == EXPECTED_COUNTS.size() and game.elapsed-stage_started >= 8.0:
             completed = true
             break
         await process_frame
     if not completed:
-        _fail("Timed out before all five expands and actual deliveries on each path")
+        _fail("Timed out before all nine reveals, actual deliveries and seven switch actions")
         return
-    print("CAPTURE_PROOF t=%.2f delivered=%d score=%d attempt=%d stations_used=%s entries_used=%s stage=%d camera=%.4f" % [
-        game.elapsed,game.delivered,game.score,attempt,str(arrivals.keys()),str(seen_entries.keys()),game.network_stage(),ui.board.scale.x
+    print("CAPTURE_PROOF t=%.2f delivered=%d score=%d attempt=%d stations_used=%s entries_used=%s switches_used=%s stage=%d camera=%.4f campaign_completed=0" % [
+        game.elapsed,game.delivered,game.score,attempt,str(arrivals.keys()),str(seen_entries.keys()),
+        str(used_switches.keys()),game.network_stage(),ui.board.scale.x
     ])
     _caption("Одна смена · %d доставок · Без пауз и победы" % game.delivered)
     # Keep input running for a final view instead of pausing the game.
@@ -113,7 +139,8 @@ func _capture() -> void:
         if ui.mode != "playing" or ui.attempt_id != attempt or game.finished or game.won or game.mistakes > 0:
             _fail("Unexpected interruption during final network view")
             return
-        _route_once()
+        if not _route_once():
+            return
         await process_frame
     print("CAPTURE_OK: stages=%s camera=%s delivered=%d score=%d elapsed=%.2f no_wins=true" % [
         str(observed_stages),str(camera_settled),game.delivered,game.score,game.elapsed
@@ -155,6 +182,13 @@ func _click(action: String, expected: String) -> bool:
     if not ui.buttons.has(action):
         _fail("Missing button %s on %s" % [action,ui.mode])
         return false
+    if DisplayServer.get_name().to_lower() == "headless":
+        ui._act(action)
+        await process_frame
+        if ui.mode != expected:
+            _fail("Expected headless screen %s, got %s" % [expected,ui.mode])
+            return false
+        return true
     var bounds: Rect2 = ui.buttons[action]
     var position: Vector2 = ui.origin + bounds.get_center()
     for pressed in [true,false]:
@@ -179,7 +213,7 @@ func _key(code: Key) -> void:
         event.pressed = pressed
         root.push_input(event,true)
 
-func _route_once() -> void:
+func _route_once() -> bool:
     # Act on each train's visible destination signs; do not read hidden target,
     # modify schedules, grant lives, advance the clock or teleport the trains.
     var game = ui.game
@@ -192,13 +226,21 @@ func _route_once() -> void:
         var visible: Array = game.destinations(train)
         if visible.is_empty():
             continue
-        var desired: int = 0 if visible[0] in game.routes.J2 else 1
-        if fork != "J1":
-            desired = game.routes[fork].find(visible[0])
+        var child: String = game.child_for_target(fork,visible[0])
+        var desired: int = game.routes[fork].find(child)
         if desired >= 0 and game.switches[fork] != desired:
-            _key(KEY_1 + game.SWITCH_IDS.find(fork))
+            var i: int = game.switch_ids().find(fork)
+            if i < 0 or i > 6:
+                _fail("Invalid real switch key for " + fork)
+                return false
+            _key(KEY_1 + i)
+            if game.switches[fork] != desired:
+                _fail("Keyboard action did not change " + fork)
+                return false
+            used_switches[fork] = true
     if game.pending_mail() >= 0:
         _key(KEY_F)
+    return true
 
 func _fail(reason: String) -> void:
     push_error("CAPTURE_FAIL: " + reason)

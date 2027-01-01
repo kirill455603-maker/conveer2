@@ -3,6 +3,7 @@ extends RefCounted
 const SWAP_AFTER := 9
 const MAX_LEVELS: int = 20
 const STATIONS: Array[String] = ["RED", "YELLOW", "BLUE", "GREEN"]
+const EXTRA_STATIONS: Array[String] = ["PURPLE", "ORANGE", "PINK", "TEAL"]
 const TITLES: Array[String] = [
     "Первый рейс", "Вторая платформа", "Экспресс", "Час пик",
     "Грузовой состав", "Островной узел", "Пружинная стрелка",
@@ -97,9 +98,8 @@ static func build_challenge(mode: String, seed_value: int, round_number: int = 1
     cfg.title = "Смена дня" if mode == "daily" else "Раунд %d" % stage
     return cfg
 
-# One readably routed map for a complete endless attempt. Later traffic adds new
-# train types, not new platform topology while a train is already on the tracks.
-static func build_endless(seed_value: int) -> Dictionary:
+# One complete, precomputed expanding network. No live edge is ever replaced.
+static func build_endless(seed_value: int, completed_campaign: int = MAX_LEVELS) -> Dictionary:
     var layout := _assemble(8, posmod(seed_value, MAPS.size()), _station_order(posmod(seed_value, 24)), 0, 6)
     layout.mode = "endless"
     layout.seed = seed_value
@@ -107,7 +107,10 @@ static func build_endless(seed_value: int) -> Dictionary:
     layout.title = "Без конца"
     layout.intro = "Сверяй фигуры поездов и станций."
     layout.spring = false
-    layout.reserve = true
+    layout.reserve = false
+    layout.campaign_completed = clampi(completed_campaign, 0, MAX_LEVELS)
+    for i in range(EXTRA_STATIONS.size()):
+        layout.order.append(EXTRA_STATIONS[posmod(seed_value + i, EXTRA_STATIONS.size())])
     layout.holds = 2
     layout.lives = 3
     layout.wave.clear()
