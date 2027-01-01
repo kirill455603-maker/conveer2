@@ -99,6 +99,7 @@ func verify_geometry(ui, stage: int) -> void:
             ui._input(key)
             expect(g.switches[id] == old, "locked keyboard control cannot alter the fixed route")
             continue
+        verify_gap_for_source(ui,id)
         var before_angle: float = ui.board._direction(id)
         var event := InputEventMouseButton.new()
         event.button_index = MOUSE_BUTTON_LEFT
@@ -106,12 +107,35 @@ func verify_geometry(ui, stage: int) -> void:
         event.position = ui.board.get_transform() * ui.board.positions[id]
         ui._gui_input(event)
         expect(g.switches[id] != old, "touch at visible switch changes route")
+        verify_gap_for_source(ui,id)
         var after_angle: float = ui.board._direction(id)
         expect(absf(angle_difference(before_angle,after_angle)) >= 0.9,"selected arrow rotates to a meaningfully distinct heading")
         expect(signf(cos(after_angle)) == signf(ui.board.positions[g.outbound(id)].x-ui.board.positions[id].x),"arrow points to chosen branch")
         ui._input(key)
         expect(g.switches[id] == old, "touch route can be restored by keyboard")
     verify_viewports(ui)
+
+func verify_gap_for_source(ui,id: String) -> void:
+    var board = ui.board
+    var selected := {}
+    var inactive := {}
+    for run in board.visible_track_runs():
+        if run.get("entry",false) or run.source != id:
+            continue
+        if run.active:
+            selected = run
+        else:
+            inactive = run
+    expect(not selected.is_empty() and not inactive.is_empty(),"real fork has selected and inactive run")
+    if selected.is_empty() or inactive.is_empty():
+        return
+    expect(not selected.gap and inactive.gap,"only disconnected branch has a gap")
+    expect(inactive.points[0].distance_to(board.positions[id])>=65.0,"gap extends visibly past marker")
+    var min_distance := INF
+    for i in range(1,selected.points.size()):
+        var closest := Geometry2D.get_closest_point_to_segment(inactive.points[0],selected.points[i-1],selected.points[i])
+        min_distance = minf(min_distance,closest.distance_to(inactive.points[0]))
+    expect(min_distance>=20.0,"gap does not erase selected sibling")
 
 func verify_viewports(ui) -> void:
     var g = ui.game
@@ -125,6 +149,7 @@ func verify_viewports(ui) -> void:
         var label_boxes: Array[Rect2] = []
         for i in range(active.size()):
             var id: String = active[i]
+            verify_gap_for_source(ui,id)
             var rect: Rect2 = ui.buttons[id]
             expect(rect.size.x * factor >= 44.0, "44 px switch at %s: %s" % [str(px),id])
             expect(rect.position.x >= -extra and rect.end.x <= 720+extra and rect.position.y>=260 and rect.end.y<=1010,"controls within board")
@@ -184,7 +209,12 @@ func verify_track_paint(ui, stage: int) -> void:
     var coverage := {}
     var entry_run := {}
     for run in board.visible_track_runs():
-        expect(not run.gap,"endless rails have no artificial paper gap")
+        var should_gap: bool = not run.get("entry",false) and not run.active and run.source in g.active_switch_ids()
+        expect(run.gap==should_gap,"gap only at unselected real fork")
+        var distance: float = float(run.get("trim_start",0.0))
+        expect(is_equal_approx(distance,76.0 if should_gap else 0.0),"only inactive real branch start trimmed")
+        expect(run.points[0].distance_to(board.paths[run.segments[0]].at(distance)) < 0.01,"drawn points start at intended rail distance")
+        expect(run.points[-1] == board.paths[run.segments.back()].points[-1],"trim preserves downstream endpoint")
         if run.get("entry",false) and run.source == "SPAWN":
             entry_run = run
         for segment in run.segments:
@@ -193,7 +223,9 @@ func verify_track_paint(ui, stage: int) -> void:
             expect(node not in g.active_switch_ids(), "no active switch concealed by rail paint")
             expect(run.points.count(board.positions[node])==1,"one point at fixed junction")
         if run.segments.size()>1 and run.segments.back() in g.active_station_ids():
-            expect(run.color == board.TINT[run.segments.back()] and not run.gap,"continuous terminal paint")
+            var hue: Color = board.TINT[run.segments.back()]
+            var expected_color: Color = hue if run.active else hue.lerp(board.PAPER,0.32)
+            expect(run.tint == hue and run.color == expected_color,"uniform station tint along downstream rail")
     for track in g.active_track_ids():
         expect(coverage.get(track,0)==1,"each visible track including entries drawn once")
     if stage == 1:
@@ -216,10 +248,11 @@ func verify_track_paint(ui, stage: int) -> void:
             if joined.is_empty():
                 continue
             expect(joined.segments.size() >= 2, "fixed segments are one paint run")
-            expect(joined.points[0] == board.positions.J1 and joined.points[-1] == board.positions[terminal], "continuous color covers the entire path")
-            expect(joined.color == board.TINT[terminal], "whole uninterrupted branch uses its actual station color")
+            expect(joined.points[0].distance_to(board.paths[joined.segments[0]].at(0.0 if direction==1 else 76.0)) < 0.01 and joined.points[-1] == board.positions[terminal], "gap only near true arrow, continuous downstream")
+            var hue: Color = board.TINT[terminal]
+            expect(joined.color == (hue if direction==1 else hue.lerp(board.PAPER,0.32)), "whole downstream branch uses uniform station hue")
             expect(joined.active == (direction == 1) and joined.width == (18 if direction == 1 else 13), "arrow selection still visible by track weight")
-            expect(not joined.gap, "inactive fixed branch must not erase a piece of color")
+            expect(joined.gap==(direction==0), "inactive branch gap only at true J1")
         if g.switches.J1 != original:
             ui._act("J1")
     if stage == 9:

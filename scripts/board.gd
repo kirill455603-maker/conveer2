@@ -15,6 +15,7 @@ var skin := "classic"
 ## The map has its own camera. HUD, menus and simulation stay at scale 1.
 const CAMERA_PIVOT := Vector2(360,650)
 const ZOOM_STEP := 0.015
+const DISCONNECTED_START := 76.0
 var camera_target := 1.0
 var reveal_age := 10.0
 var reveal_nodes: Array[String] = []
@@ -90,8 +91,15 @@ func visible_track_ids() -> Array[String]:
 # Visible paint runs follow routing decisions, not the precomputed graph's
 # internal vertices. An unopened fork inherits its single terminal's color
 # along both segments; only a real two-way switch splits them into separate
-# tracks. The inactive single branch stays continuous and distinguishable by
-# its narrower stroke and absence of the selected-route chevron.
+# tracks. A visible inactive switch intentionally disconnects only the first
+# short portion of its branch, never an internal fixed junction.
+func _disconnected_points(path: RailGame.Route, distance: float) -> PackedVector2Array:
+    var result := PackedVector2Array([path.at(distance)])
+    for i in range(1,path.points.size()):
+        if path.lengths[i] > distance + 0.0001:
+            result.append(path.points[i])
+    return result
+
 func visible_track_runs() -> Array[Dictionary]:
     var runs: Array[Dictionary] = []
     var active_tracks := visible_track_ids()
@@ -113,7 +121,7 @@ func visible_track_runs() -> Array[Dictionary]:
         var warning := entry == game.warning_entry()
         runs.append({"source":entry,"entry":true,"segments":entry_segments,"points":entry_points,
             "active":warning,"tint":INK,"color":INK if joined or warning else MUTED,
-            "width":16 if joined or warning else 11,"gap":false})
+            "width":16 if joined or warning else 11,"gap":false,"trim_start":0.0})
     for source in game.routes:
         # A fixed junction reached by a previous outbound path is already
         # included in that path's run. The first entry, SPAWN, has its own paint.
@@ -123,7 +131,9 @@ func visible_track_runs() -> Array[Dictionary]:
             if target not in active_tracks:
                 continue
             var segments: Array[String] = [target]
-            var points: PackedVector2Array = paths[target].points.duplicate()
+            var active: bool = game.outbound(source) == target
+            var trim: float = DISCONNECTED_START if game.is_endless() and source in active_switches and not active else 0.0
+            var points: PackedVector2Array = _disconnected_points(paths[target],trim) if trim>0.0 else paths[target].points.duplicate()
             var end: String = target
             while end in game.routes and end not in active_switches:
                 var exits: Array = game.routes[end].filter(func(id): return id in active_tracks)
@@ -133,12 +143,12 @@ func visible_track_runs() -> Array[Dictionary]:
                 segments.append(end)
                 points.append_array(paths[end].points.slice(1))
             var continuous := segments.size() > 1
-            var active: bool = game.outbound(source) == target
             var tint: Color = TINT.get(end, INK)
             runs.append({"source": source, "entry": false, "segments": segments, "points": points,
                 "active": active, "tint": tint,
-                "color": tint if active or continuous else tint.lerp(PAPER, 0.32 if game.is_endless() else 0.54),
-                "width": 18 if active else 13, "gap": not active and not continuous and not game.is_endless()})
+                "color": tint if active or (continuous and not game.is_endless()) else tint.lerp(PAPER, 0.32 if game.is_endless() else 0.54),
+                "width": 18 if active else 13, "trim_start":trim,
+                "gap": trim > 0.0 or (not active and not continuous and not game.is_endless())})
     return runs
 
 func _active_nodes() -> Array[String]:
@@ -250,7 +260,7 @@ func _draw() -> void:
         if run.entry:
             _entrance(source)
             continue
-        if run.gap:
+        if run.gap and not game.is_endless():
             draw_line(path.at(45), path.at(67), PAPER, 18, true)
         elif run.active:
             var a: Vector2 = path.at(68)

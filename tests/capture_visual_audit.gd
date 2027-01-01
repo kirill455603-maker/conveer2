@@ -25,6 +25,20 @@ func _capture() -> void:
     if headless:
         print("AUDIT_HEADLESS: state and key-event logic only; no pixels or PNGs")
     else:
+        # Project desktop overrides are 360×640; command-line --resolution
+        # alone did not override those in the successful MovieMaker CI log.
+        # Resize the actual window before instantiating the UI. Never upscale
+        # a 360×640 image and call it a real 720×1280 screenshot.
+        root.size = Vector2i(WIDTH,HEIGHT)
+        for _i in range(FPS*2):
+            await process_frame
+            await RenderingServer.frame_post_draw
+            if root.size == Vector2i(WIDTH,HEIGHT) and root.get_texture().get_width() == WIDTH and root.get_texture().get_height() == HEIGHT:
+                break
+        if root.size != Vector2i(WIDTH,HEIGHT) or root.get_texture().get_width() != WIDTH or root.get_texture().get_height() != HEIGHT:
+            _fail("Requested window and actual viewport did not become 720×1280 (window=%s, viewport=%s)" % [str(root.size),str(root.get_texture().get_size())])
+            return
+        print("AUDIT_VIEWPORT: window=%s viewport=%s" % [str(root.size),str(root.get_texture().get_size())])
         var err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT))
         if err != OK:
             _fail("Cannot create screenshot directory")

@@ -110,7 +110,9 @@ jobs:
       - name: Install real viewport rendering tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri
+          # Keep the already successful video job's dependency set. Godot
+          # dynamically loads XCursor; declare it and fontconfig explicitly.
+          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri ffmpeg libxcursor1 fontconfig
       - name: Prepare isolated novice and expert-fixture profile
         shell: bash
         run: |
