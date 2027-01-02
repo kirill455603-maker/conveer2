@@ -1,0 +1,88 @@
+name: Product Design current station warning visual evidence
+on:
+  push:
+    branches:
+      - feature/station-exchange-warning
+    paths:
+      - scripts/**
+      - tests/capture_main40_swap_warning.gd
+      - .github/workflows/main40-swap-warning-visual.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  visual-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    container:
+      image: barichello/godot-ci:4.8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm feature descends from current 40-shift main
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git merge-base --is-ancestor 8a3c7ae55079142cdbd5bfadcfe68f7bb47e0743 HEAD
+          git rev-parse HEAD
+      - name: Install native X11 and video tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri ffmpeg libxcursor1 fontconfig
+      - name: Prepare output
+        run: |
+          mkdir -p build/main40-swap-warning
+          touch build/.gdignore
+      - name: Import Godot
+        run: godot --headless --path . --editor --import --quit
+      - name: Record actual countdown, signal control, exchange and arrival
+        shell: bash
+        run: |
+          set -euo pipefail
+          for level in 19 40; do
+            export XDG_DATA_HOME="$(mktemp -d)"
+            export XDG_CONFIG_HOME="$(mktemp -d)"
+            export XDG_CACHE_HOME="$(mktemp -d)"
+            out="build/main40-swap-warning"
+            xvfb-run -a -s '-screen 0 1280x1440x24 -nolisten tcp' \
+              timeout 420s godot --path . --rendering-method gl_compatibility \
+                --display-driver x11 --audio-driver Dummy \
+                --resolution 720x1280 --fixed-fps 15 --disable-vsync \
+                --write-movie "$out/shift-$level.avi" \
+                -s res://tests/capture_main40_swap_warning.gd -- --level="$level" \
+                2>&1 | tee "$out/shift-$level.log"
+            grep -q "^MAIN40_WARNING_CAPTURE_OK level=$level rendered=true .*mistakes=0" "$out/shift-$level.log"
+            grep -q "^MAIN40_SWAP_EVENT level=$level .*active_trains=0$" "$out/shift-$level.log"
+            grep -q "^MAIN40_SWAP_POST level=$level .*mistakes=0$" "$out/shift-$level.log"
+            for state in before-warning warning-3 warning-2 warning-1 after-exchange after-delivery; do
+              grep -q "^MAIN40_WARNING_SHOT level=$level name=$state " "$out/shift-$level.log"
+              test -s "$out/shift-$level-$state.png"
+            done
+            if [ "$level" = 40 ]; then
+              grep -q '^MAIN40_WARNING_SIGNAL level=40' "$out/shift-$level.log"
+              test -s "$out/shift-$level-warning-with-signal.png"
+            fi
+            start="$(awk '/^MAIN40_SWAP_CLIP/ {for(i=1;i<=NF;i++) if($i~/^start=/) print substr($i,7)}' "$out/shift-$level.log")"
+            duration="$(awk '/^MAIN40_SWAP_CLIP/ {for(i=1;i<=NF;i++) if($i~/^duration=/) print substr($i,10)}' "$out/shift-$level.log")"
+            test -n "$start"
+            test -n "$duration"
+            test -s "$out/shift-$level.avi"
+            ffmpeg -y -hide_banner -loglevel warning -ss "$start" -i "$out/shift-$level.avi" -t "$duration" \
+              -vf 'scale=540:960:flags=lanczos,fps=15' -an -c:v libx264 -preset fast -crf 20 -maxrate 500k -bufsize 750k \
+              -pix_fmt yuv420p -movflags +faststart "$out/shift-$level-station-warning.mp4"
+            test "$(wc -c < "$out/shift-$level-station-warning.mp4")" -lt 5242880
+            ffprobe -v error -show_entries stream=codec_name,width,height -show_entries format=duration,size -of default=nw=1 "$out/shift-$level-station-warning.mp4"
+            ffprobe -v error -show_entries format=duration -of csv=p=0 "$out/shift-$level-station-warning.mp4" | awk '{exit !($1 >= 5 && $1 <= 40)}'
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conveer2-main40-station-warning-visual
+          path: |
+            build/main40-swap-warning/*.png
+            build/main40-swap-warning/*-station-warning.mp4
+            build/main40-swap-warning/shift-*.log
+          if-no-files-found: error
+          retention-days: 7

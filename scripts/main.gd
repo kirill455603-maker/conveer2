@@ -714,6 +714,22 @@ func _levels() -> void:
         caption = "Пройди смену %d, чтобы открыть следующий район" % (n-1)
     label(caption, Vector2(360,1195),26,MUTED,700,630)
 
+func _swap_warning_text() -> String:
+    if mode != "playing":
+        return ""
+    var remaining := game.swap_warning_remaining()
+    if remaining < 0:
+        return ""
+    if remaining == 0:
+        return "Обмен станций: ждём свободные пути"
+    return "До обмена станций: %d %s" % [remaining,"рейс" if remaining == 1 else "рейса"]
+
+func _swap_warning_rect() -> Rect2:
+    return Rect2(42,1080 if spread >= 350 else 1036,636,34)
+
+func _swap_warning_hint_pos() -> Vector2:
+    return Vector2(360,1134 if spread >= 350 else (1090 if not _swap_warning_text().is_empty() else 1051))
+
 func _hud() -> void:
     draw_set_transform(origin - Vector2(0,headroom))
     _round_button("paused",Vector2(638+spread,80),"pause")
@@ -790,7 +806,16 @@ func _hud() -> void:
             hint = "Верный маршрут!"
     draw_set_transform(origin + Vector2(0, headroom))
     var wide := spread >= 350
-    var hint_pos := Vector2(360,1134 if wide else 1051)
+    var warning_text := _swap_warning_text()
+    if not warning_text.is_empty():
+        var warning_rect := _swap_warning_rect()
+        var center := warning_rect.get_center()
+        var tint := PURPLE.darkened(0.13)
+        box(warning_rect,tint.lerp(PAPER,0.90),15,tint,2)
+        arrow(Vector2(68,center.y-5),Vector2.RIGHT,10,tint,3)
+        arrow(Vector2(68,center.y+5),Vector2.LEFT,10,tint,3)
+        label(warning_text,Vector2(373,center.y),27,INK,800,575)
+    var hint_pos := _swap_warning_hint_pos()
     var hint_color := INK
     if game.signal_entry() != "":
         hint_color = RED.darkened(0.23) if game.green and not game.oncoming.is_empty() else INK

@@ -33,6 +33,7 @@ jobs:
       - name: Deterministic gameplay tests
         run: |
           timeout 60s godot --headless --path . -s res://tests/test_game.gd
+          timeout 60s godot --headless --path . -s res://tests/test_swap_warning.gd
           timeout 180s godot --headless --path . -s res://tests/test_variation.gd
           timeout 120s godot --headless --path . -s res://tests/test_endless.gd
           timeout 60s godot --headless --path . -s res://tests/test_network_expansion.gd

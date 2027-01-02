@@ -79,6 +79,21 @@ func reset() -> void:
         last_route[id] = game.outbound(id)
         ripples[id] = 1.0
 
+# Matching badges distinguish the two reversal pairs without using only
+# colour. The badges sit outboard of each terminal, away from its route.
+func swap_warning_marker(station: String) -> Dictionary:
+    var pairs: Array = game.swap_warning_pairs()
+    for i in range(pairs.size()):
+        if station not in pairs[i]:
+            continue
+        var p: Vector2 = positions[station]
+        var badge := p + Vector2(-52 if p.x < 360.0 else 52,-23)
+        return {"center": p, "radius": 50.0 + 1.5*sin(game.elapsed*4.0),
+            "badge_rect": Rect2(badge-Vector2(17,17),Vector2(34,34)),
+            "label": "А" if i == 0 else "Б",
+            "color": PURPLE.darkened(0.13) if i == 0 else TEAL.darkened(0.12)}
+    return {}
+
 func visible_station_ids() -> Array[String]:
     return game.active_station_ids()
 
@@ -332,9 +347,17 @@ func _draw() -> void:
             var u := clampf((swap_age-p.x*0.00025)/0.55,0,1)
             p.y += 38*(1-u)*cos(u*PI*2)
             ring(p,41+u*39,Color(TINT[station],1-u),4)
+        var warning := swap_warning_marker(station)
+        if not warning.is_empty():
+            ring(warning.center,warning.radius,warning.color,4)
         shape(SYMBOL[station],p+Vector2(0,6),36*scale_factor,Color(INK,0.14))
         shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
         shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
+        if not warning.is_empty():
+            var badge: Vector2 = warning.badge_rect.get_center()
+            disk(badge,17,warning.color)
+            ring(badge,17,PAPER,2)
+            label(warning.label,badge,23,PAPER,800)
     # A vertex without a routing choice is ordinary rail, with no dot or
     # other switch marker. Numbering remains stable when new forks appear.
     for id in visible_switch_ids():

@@ -104,6 +104,19 @@ func _build_endless_tracks(order: Array) -> void:
         routes[pair] = [order[i],order[i+4]]
     tracks = make_paths(positions)
 
+# Preview the existing exchange boundary, without changing simulation or
+# timetable. A missed train is also processed; elapsed time is not the count.
+func swap_warning_remaining() -> int:
+    if is_endless() or not config.get("swap",false) or swapped or finished or processed < LevelData.SWAP_AFTER - 3:
+        return -1
+    return maxi(0, LevelData.SWAP_AFTER-processed)
+
+func swap_warning_pairs() -> Array:
+    if swap_warning_remaining() < 0:
+        return []
+    var order: Array = config.order
+    return [[order[0],order[3]],[order[1],order[2]]]
+
 func station_ids() -> Array[String]:
     var ids: Array[String] = []
     ids.assign(config.order)
