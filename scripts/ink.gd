@@ -226,3 +226,17 @@ func heart(p: Vector2, r: float, color: Color) -> void:
         disk(p+Vector2(side*0.43,-0.26)*r,0.57*r,color)
     draw_colored_polygon([p+Vector2(-0.88,0.07)*r,p+Vector2(0,-0.38)*r,
         p+Vector2(0.88,0.07)*r,p+Vector2(0,0.99)*r],color)
+
+func station_token(id: String, p: Vector2, radius: float, opacity: float = 1.0) -> void:
+    if not SYMBOL.has(id):
+        return
+    shape(SYMBOL[id],p,radius,Color(PAPER,opacity),Color(INK,opacity),maxf(2.0,radius*0.14))
+    shape(SYMBOL[id],p,radius*0.56,Color(TINT[id],opacity))
+
+func exchange_marks(pair: Array, center: Vector2, radius: float = 18.0, spacing: float = 37.0) -> void:
+    if pair.size() != 2:
+        return
+    station_token(str(pair[0]),center-Vector2(spacing,0),radius)
+    station_token(str(pair[1]),center+Vector2(spacing,0),radius)
+    arrow(center-Vector2(0,6),Vector2.RIGHT,10,MUTED,3)
+    arrow(center+Vector2(0,6),Vector2.LEFT,10,MUTED,3)

@@ -4,7 +4,8 @@ var game: RailGame
 var angles := {}
 var last_route := {}
 var ripples := {}
-var swap_age := 2.0
+var swap_age := 10.0
+var exchange_from := {}
 var effects: Array[Dictionary] = []
 var positions := {}
 var paths := {}
@@ -49,9 +50,60 @@ func layout(extra: float) -> void:
     queue_redraw()
 
 func _remap() -> void:
-    swap_age = 0.0
+    var old := positions.duplicate()
+    exchange_from.clear()
+    var stretch := 1.0+spread/(420.0 if game.is_endless() else 300.0)
     layout(spread)
+    for id in visible_station_ids():
+        if old.has(id) and old[id] != positions[id]:
+            var raw: Vector2 = old[id]
+            raw.x = 360+(raw.x-360)/stretch
+            exchange_from[id] = raw
+    swap_age = 0.0
     effects.clear()
+
+func exchange_highlight_ids() -> Array[String]:
+    var ids: Array[String] = []
+    if game.exchange_phase == "idle" and (game.exchange_count == 0 or swap_age >= 4.4):
+        return ids
+    for pair in game.exchange_pairs():
+        for id in pair:
+            if id in visible_station_ids() and id not in ids:
+                ids.append(id)
+    return ids
+
+func exchange_motion_progress(id: String) -> float:
+    if game.exchange_phase != "animation":
+        return 1.0
+    var pairs: Array = game.exchange_pairs()
+    var overall := clampf(1.0-game.exchange_seconds_left()/RailGame.EXCHANGE_ANIMATION_TIME,0.0,1.0)
+    # Animate campaign pairs sequentially to distinguish all four tokens.
+    for i in range(pairs.size()):
+        if id in pairs[i]:
+            return clampf(overall*pairs.size()-i,0.0,1.0)
+    return 1.0
+
+func _exchange_ease(t: float) -> float:
+    return t*t*(3.0-2.0*t)
+
+func exchange_ghost_position(id: String, sample: float = -1.0) -> Vector2:
+    var target: Vector2 = positions[id]
+    if not exchange_from.has(id):
+        return target
+    var old: Vector2 = exchange_from[id]
+    old.x = 360+(old.x-360)*(1.0+spread/(420.0 if game.is_endless() else 300.0))
+    var t := clampf(sample if sample>=0.0 else exchange_motion_progress(id),0.0,1.0)
+    # A quiet corridor below all station glyphs keeps unrelated destinations
+    # visible. Opposite movers use two lanes while routing is safely paused.
+    var lane := 462.0 if old.x<target.x else 510.0
+    var stretch := 1.0+spread/(420.0 if game.is_endless() else 300.0)
+    var a := Vector2(old.x-(24.0*stretch if old.y<350 else 0.0),lane)
+    var b := Vector2(target.x-(24.0*stretch if target.y<350 else 0.0),lane)
+    if t<0.24:
+        return old.lerp(a,_exchange_ease(t/0.24))
+    elif t<0.76:
+        return a.lerp(b,_exchange_ease((t-0.24)/0.52))
+    return b.lerp(target,_exchange_ease((t-0.76)/0.24))
 
 func reset() -> void:
     camera_target = 1.0
@@ -62,7 +114,8 @@ func reset() -> void:
     layout(spread)
     effects.clear()
     guide = ""
-    swap_age = 2.0
+    swap_age = 10.0
+    exchange_from.clear()
     angles.clear()
     last_route.clear()
     ripples.clear()
@@ -302,6 +355,8 @@ func _draw() -> void:
                 var normal := Vector2.from_angle(path.angle(path.length*f)).orthogonal()
                 stroke([p-normal*25,p+normal*25],INK,11)
                 stroke([p-normal*16,p+normal*16],PAPER,4)
+    var exchange_highlight := exchange_highlight_ids()
+    var exchange_ghosts: Array[Dictionary] = []
     for station in visible_station_ids():
         var p: Vector2 = positions[station]
         var scale_factor := 1.0
@@ -311,10 +366,13 @@ func _draw() -> void:
                     scale_factor += sin(minf(fx.age*3.4,1.0)*PI)*(0.11 if game.is_endless() else 0.18)
                 else:
                     p.x += sin(fx.age*49)*maxf(0,1.0-fx.age*3)*11
-        if swap_age < 0.8:
-            var u := clampf((swap_age-p.x*0.00025)/0.55,0,1)
-            p.y += 38*(1-u)*cos(u*PI*2)
-            ring(p,41+u*39,Color(TINT[station],1-u),4)
+        if station in exchange_highlight:
+            ring(p,47+3*sin(clock*5),Color(BLUE,0.68),4)
+        if game.exchange_phase == "animation" and exchange_from.has(station) and exchange_motion_progress(station)<1.0:
+            shape(SYMBOL[station],p,33,PAPER,Color(MUTED,0.55),4)
+            shape(SYMBOL[station],p,19,Color(TINT[station],0.24))
+            exchange_ghosts.append({"id":station,"p":exchange_ghost_position(station)})
+            continue
         shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
         shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
     # A vertex without a routing choice is ordinary rail, with no dot or
@@ -329,10 +387,14 @@ func _draw() -> void:
             var phase := fposmod(clock, 1)
             ring(p, 45 + phase*24, Color(BLUE,1.0-phase), 6)
         disk(p + Vector2(0,5), 46, Color(INK, 0.12))
-        disk(p, 43, INK)
-        disk(p, 36, Color.WHITE)
-        arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
+        var waiting := game.exchange_phase == "animation"
+        disk(p, 43, MUTED if waiting else INK)
+        disk(p, 36, FAINT if waiting else Color.WHITE)
+        arrow(p, Vector2.from_angle(angles[id]), 19, MUTED if waiting else INK, 7)
         label(str(i+1), switch_label_position(id), 25, MUTED, 800)
+    for ghost in exchange_ghosts:
+        ring(ghost.p,22,Color(BLUE,0.24),3)
+        station_token(ghost.id,ghost.p,19)
     if reveal_age < 1.3:
         var t := clampf(reveal_age/1.3,0.0,1.0)
         for id in reveal_nodes:

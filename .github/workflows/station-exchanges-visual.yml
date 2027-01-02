@@ -1,0 +1,88 @@
+name: Station exchanges visual acceptance
+
+on:
+  push:
+    branches:
+      - feature/station-exchanges
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: station-exchanges-visual-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visual-audit:
+    name: Product Design actual station exchange screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    container:
+      image: barichello/godot-ci:4.8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install proven real X11 viewport dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri ffmpeg libxcursor1 fontconfig
+      - name: Prepare isolated fixture profiles
+        shell: bash
+        run: |
+          echo "XDG_DATA_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          mkdir -p build/station-exchanges
+          touch build/.gdignore
+      - name: Import project in Godot 4.8
+        run: godot --headless --path . --editor --import --quit
+      - name: Play actual campaign lesson and both station exchanges
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x1440x24 -nolisten tcp' \
+            timeout 720s godot --path . --rendering-method gl_compatibility \
+              --display-driver x11 --audio-driver Dummy \
+              --resolution 720x1280 --fixed-fps 15 --disable-vsync \
+              -s res://tests/capture_station_exchange.gd \
+              2>&1 | tee build/station-exchanges/capture.log
+          grep -q '^EXCHANGE_CAPTURE_OK: 23 captures .*rendered=true$' build/station-exchanges/capture.log
+          if grep -Eq 'EXCHANGE_CAPTURE_FAIL:|EXCHANGE_CAPTURE_HEADLESS:' build/station-exchanges/capture.log; then exit 1; fi
+          count="$(grep -c '^EXCHANGE_SHOT ' build/station-exchanges/capture.log)"
+          test "$count" -eq 23
+          test "$(find build/station-exchanges -maxdepth 1 -name '*.png' -size +0c | wc -l)" -eq "$count"
+          test "$(grep -c '^EXCHANGE_MUTATION_SAFE .*trains=0 ' build/station-exchanges/capture.log)" -eq 2
+          test "$(grep -c '^EXCHANGE_CAPTURE_CONTINUED .*mistakes=0 ' build/station-exchanges/capture.log)" -eq 2
+          test "$(grep -c '^EXCHANGE_LEVELS_LOCKED .*no_start=true$' build/station-exchanges/capture.log)" -eq 3
+          test -s build/station-exchanges/novice-all-shifts-names.png
+          test -s build/station-exchanges/campaign19-fixture18-all-shifts-names.png
+          grep -q '^EXCHANGE_LESSON_OK:' build/station-exchanges/capture.log
+          for state in initial preview quiz wrong-free-retry completed; do
+            test -s "build/station-exchanges/campaign19-fixture18-lesson-$state.png"
+          done
+          for prefix in campaign19-fixture18 endless-fixture19; do
+            for phase in warning warning-last-second draining midpoint settled first-train first-delivery; do
+              test -s "build/station-exchanges/$prefix-exchange-$phase.png"
+            done
+          done
+          test -s build/station-exchanges/campaign19-fixture18-exchange-midpoint-pair2.png
+          test -s build/station-exchanges/endless-fixture19-exchange-swapped-destination-delivery.png
+          test "$(grep -c '^EXCHANGE_MOTION ' build/station-exchanges/capture.log)" -eq 3
+          grep -q '^EXCHANGE_AFFECTED_DELIVERY name=endless-fixture19 ' build/station-exchanges/capture.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conveer2-station-exchange-visual
+          path: |
+            build/station-exchanges/*.png
+            build/station-exchanges/capture.log
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: conveer2-station-exchange-visual-diagnostics
+          path: build/station-exchanges
+          if-no-files-found: ignore
+          retention-days: 2

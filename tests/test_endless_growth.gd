@@ -17,7 +17,7 @@ func expect(ok: bool, message: String) -> void:
 func run() -> void:
     var game := Game.new()
     # Red against the old model: its endless layout stops growing at four.
-    game.reset_endless(123)
+    game.reset_endless(123,18)
     expect(game.config.order.size() == 8, "endless map prebuilds eight stations")
     expect(game.routes.size() == 7, "endless map prebuilds seven switches")
     if not game.has_method("child_for_target") or not game.has_method("endless_mechanics"):
@@ -27,7 +27,7 @@ func run() -> void:
         return
     var counts := [[2,1,1],[3,1,2],[4,1,3],[4,2,3],[4,3,3],[5,3,4],[6,3,5],[7,3,6],[8,3,7]]
     for seed_value in [0,1,2,123,128]:
-        _play(game,seed_value,20,counts)
+        _play(game,seed_value,18,counts) # Exchange lesson is tested by its own veteran simulation.
     for completed in [0,2,3,5,6,7,10,11,14,15,16,17]:
         _play(game,123,completed,counts)
     _proof_spring(game)

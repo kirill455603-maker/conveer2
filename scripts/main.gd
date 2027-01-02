@@ -162,12 +162,15 @@ func _arrival(station: String, points: int) -> void:
         last_wrong_station = station
     audio.cue("bell" if points else "buzz")
 
+func _lesson_ready() -> bool:
+    return lesson_step == 3 if selected_level == 19 else (selected_level not in [7,9] or lesson_step == 2)
+
 func _process(delta: float) -> void:
     clock += delta
     screen_age += delta
-    if mode == "brief" and selected_level == 7 and lesson_step == 1:
+    if mode == "brief" and selected_level in [7,19] and lesson_step == 1:
         lesson_time += delta
-        if lesson_time >= 0.8:
+        if lesson_time >= (1.0 if selected_level == 19 else 0.8):
             lesson_step = 2
         queue_redraw()
     if mode == "result" and screen_age < 2.5:
@@ -187,8 +190,9 @@ func _process(delta: float) -> void:
                 return
         elif board.guide.is_empty():
             life_glow = maxf(0.0, life_glow-delta)
-            active_seconds += minf(delta,0.15)
-            ad_active_ms += minf(delta,0.15) * 1000.0
+            if game.exchange_phase != "animation":
+                active_seconds += minf(delta,0.15)
+                ad_active_ms += minf(delta,0.15) * 1000.0
             game.advance(delta)
             if play_mode == "endless" and (game.finished or game.delivered >= checkpoint_delivered + 3 or game.elapsed >= checkpoint_seconds + 10.0):
                 _save_endless_record() # Checkpoint at most every few arrivals, never per frame.
@@ -252,12 +256,14 @@ func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         if event.keycode == KEY_ESCAPE:
             _back()
-        elif mode == "brief" and selected_level in [7,9] and lesson_step < 2:
+        elif mode == "brief" and selected_level in [7,9,19] and not _lesson_ready():
             if event.keycode in [KEY_ENTER, KEY_SPACE] and lesson_step == 0:
-                _act("lesson_switch" if selected_level == 7 else "lesson_tunnel")
+                _act("lesson_switch" if selected_level == 7 else ("lesson_tunnel" if selected_level == 9 else "lesson_swap"))
             elif selected_level == 9 and lesson_step == 1 and event.keycode in [KEY_1,KEY_2]:
                 var correct: bool = _tunnel_choices()[event.keycode - KEY_1] == str(game.wave[0].target)
                 _act("lesson_correct" if correct else "lesson_wrong")
+            elif selected_level == 19 and lesson_step == 2 and event.keycode in [KEY_1,KEY_2]:
+                _act("lesson_swap_left" if event.keycode == KEY_1 else "lesson_swap_right")
         elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result", "brief"]:
             _act("primary")
         elif mode == "playing":
@@ -374,7 +380,7 @@ func _execute(action: String) -> void:
     if mode == "playing" and game.finished:
         return
     if action in game.switch_ids():
-        if mode != "playing" or action not in game.active_switch_ids() or (board.guide != "" and board.guide != action):
+        if mode != "playing" or game.exchange_phase == "animation" or action not in game.active_switch_ids() or (board.guide != "" and board.guide != action):
             return
         game.toggle_switch(action)
         board.guide = ""
@@ -389,7 +395,7 @@ func _execute(action: String) -> void:
         queue_redraw()
         return
     if action == "hold":
-        if mode == "playing" and board.guide == "" and game.use_hold():
+        if mode == "playing" and game.exchange_phase != "animation" and board.guide == "" and game.use_hold():
             audio.cue("click")
         return
     audio.cue("click")
@@ -422,6 +428,24 @@ func _execute(action: String) -> void:
                 if not lesson_wrong:
                     lesson_step = 2
                 queue_redraw()
+        "lesson_swap":
+            if mode == "brief" and selected_level == 19 and lesson_step == 0:
+                lesson_step = 1
+                lesson_time = 0.0
+                lesson_wrong = false
+                queue_redraw()
+        "lesson_swap_left", "lesson_swap_right":
+            if mode == "brief" and selected_level == 19 and lesson_step == 2:
+                lesson_wrong = action != "lesson_swap_right"
+                if not lesson_wrong:
+                    lesson_step = 3
+                queue_redraw()
+        "lesson_swap_again":
+            if mode == "brief" and selected_level == 19 and lesson_step == 2:
+                lesson_step = 0
+                lesson_time = 0.0
+                lesson_wrong = false
+                queue_redraw()
         "restore":
             depot.restore()
         "buy":
@@ -432,7 +456,7 @@ func _execute(action: String) -> void:
                 depot.buy(Depot.REMOVE_ADS)
         "primary":
             if mode == "brief":
-                if selected_level not in [7,9] or lesson_step == 2:
+                if _lesson_ready():
                     _depart()
             elif mode == "paused":
                 _show_screen("playing")
@@ -604,7 +628,7 @@ func _challenges() -> void:
 
 func _endless_unlock_hint() -> String:
     var done := int(progress_data.completed)
-    for gate in [[3,"Экспресс"],[5,"Грузовой состав"],[7,"Пружинная стрелка"],[11,"Запас времени"],[15,"Пересадка"],[17,"Почтовый рейс"]]:
+    for gate in [[3,"Экспресс"],[5,"Грузовой состав"],[7,"Пружинная стрелка"],[11,"Запас времени"],[15,"Пересадка"],[17,"Почтовый рейс"],[19,"Обмен станций"]]:
         if done < int(gate[0]):
             return "«%s»: пройди смену %d" % [gate[1],gate[0]]
     return "Особые правила открыты — появятся по ходу игры."
@@ -620,6 +644,40 @@ func _challenge_card(key: String, y: int, accent: Color, glyph: String, title: S
     label(subtitle,Vector2(88,y+130),27,MUTED,700,541,HORIZONTAL_ALIGNMENT_LEFT)
     label(record,Vector2(88,y+177),27,accent.darkened(0.34),800,541,HORIZONTAL_ALIGNMENT_LEFT)
 
+# Every shift previews its actual name, including locked routes.
+func _shift_title_lines(n: int) -> PackedStringArray:
+    var title: String = LevelData.TITLES[n-1]
+    var width := 134.0 if n%5 == 0 or n%5 == 1 else 142.0
+    if face(700).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,24).x <= width:
+        return PackedStringArray([title])
+    var words := title.split(" ", false)
+    if words.size() <= 2:
+        return words
+    var first := ""
+    var second := ""
+    for i in range(words.size()):
+        if i < ceili(float(words.size())/2.0):
+            first += ("" if first.is_empty() else " ")+words[i]
+        else:
+            second += ("" if second.is_empty() else " ")+words[i]
+    return PackedStringArray([first,second])
+
+func _shift_position(n: int) -> Vector2:
+    return Vector2(68+146*((n-1)%5),295+244*floori(float(n-1)/5.0))
+
+func _shift_hit_rect(n: int) -> Rect2:
+    return Rect2(_shift_position(n)-Vector2(66,48),Vector2(132,188))
+
+func _draw_shift_title(n: int,p: Vector2,unlocked: bool) -> void:
+    var lines := _shift_title_lines(n)
+    var width := 134.0 if n%5 == 0 or n%5 == 1 else 142.0
+    var color := INK if unlocked else MUTED
+    if lines.size() == 1:
+        label(lines[0],p+Vector2(0,103),24,color,700,width)
+    else:
+        for i in range(lines.size()):
+            label(lines[i],p+Vector2(0,87+34*i),24,color,700,width)
+
 func _levels() -> void:
     _round_button("back",Vector2(76,80),"back")
     label("Все смены",Vector2(151,78),49,INK,800,330,HORIZONTAL_ALIGNMENT_LEFT)
@@ -631,25 +689,30 @@ func _levels() -> void:
         var tint: Color = [RED,BLUE,GREEN,YELLOW][row]
         disk(Vector2(60,y),11,tint)
         label(LevelData.DISTRICTS[row],Vector2(88,y),32,INK,800,300,HORIZONTAL_ALIGNMENT_LEFT)
-        draw_line(Vector2(98,y+102),Vector2(622,y+102),tint,10,true)
+        draw_line(Vector2(68,y+90),Vector2(652,y+90),tint,10,true)
         for col in range(5):
             var n := 1 + row*5 + col
-            var p := Vector2(98+col*131,y+102)
+            var p := _shift_position(n)
             var key := str(n)
             var unlocked: bool = n <= progress_data.unlocked
-            var active := selected_level == n or hover == key
-            disk(p,47, INK if active else PAPER)
-            ring(p,47,INK if unlocked else FAINT,5)
+            var active := unlocked and (selected_level == n or hover == key)
+            disk(p,42,INK if active else PAPER)
+            ring(p,42,INK if unlocked else FAINT,5)
+            label("%02d" % n,p,32,PAPER if active else (INK if unlocked else MUTED),800)
             if unlocked:
-                buttons[key] = Rect2(p - Vector2(59,59),Vector2(118,140))
-                label("%02d" % n,p,33,PAPER if active else INK,800)
+                buttons[key] = _shift_hit_rect(n)
                 for i in range(3):
-                    shape("star",p+Vector2((i-1)*29,74),12,YELLOW if i < int(_best(n).get("stars",0)) else FAINT)
+                    shape("star",p+Vector2((i-1)*29,60),10,YELLOW if i < int(_best(n).get("stars",0)) else FAINT)
             else:
-                icon("lock",p, MUTED)
+                var badge := p+Vector2(31,30)
+                disk(badge,13,PAPER)
+                ring(badge,13,FAINT,2)
+                draw_arc(badge-Vector2(0,2),5,PI,TAU,16,MUTED,2,true)
+                box(Rect2(badge-Vector2(7,1),Vector2(14,9)),MUTED,3)
+            _draw_shift_title(n,p,unlocked)
     var n := hover.to_int() if hover.is_valid_int() else selected_level
     var best := int(_best(n).get("score",0))
-    var caption := "%s   ·   Рекорд %d" % [LevelData.TITLES[n-1],best] if best else "Нажми на номер, чтобы начать смену"
+    var caption := "%s   ·   Рекорд %d" % [LevelData.TITLES[n-1],best] if best else "Нажми на смену, чтобы начать"
     label(caption, Vector2(360,1195),26,MUTED,700,630)
 
 func _hud() -> void:
@@ -695,8 +758,6 @@ func _hud() -> void:
         hint = "Ещё одна жизнь! Проверь стрелки."
     elif game.hold_timer > 0:
         hint = "Время остановлено. Переводи стрелки!"
-    elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
-        hint = "Пути изменились! Проверь станции."
     elif board.expansion_hint() != "":
         hint = board.expansion_hint()
     elif mail >= 0:
@@ -724,13 +785,17 @@ func _hud() -> void:
             hint = "Верный маршрут!"
     draw_set_transform(origin + Vector2(0, headroom))
     var wide := spread >= 350
-    label(hint,Vector2(360,1134 if wide else 1051),29,INK,700,650)
+    var exchange_words := _exchange_banner_text()
+    if not exchange_words.is_empty():
+        _exchange_banner(1134 if wide else 1072,exchange_words)
+    else:
+        label(hint,Vector2(360,1134 if wide else 1051),29,INK,700,650)
     if wide and not DisplayServer.is_touchscreen_available():
         label("1–%d  —  стрелки      Пробел  —  стоп-время" % game.switch_ids().size(), Vector2(360,1195), 24, MUTED)
     draw_set_transform(origin + Vector2(-spread,headroom))
     _queue()
     draw_set_transform(origin + Vector2(spread,headroom))
-    var available := game.holds > 0 and board.guide == "" and game.hold_timer <= 0
+    var available := game.holds > 0 and board.guide == "" and game.hold_timer <= 0 and game.exchange_phase != "animation"
     var frozen := game.hold_timer > 0
     var rect := Rect2(360,1110,320,109)
     if available:
@@ -742,12 +807,37 @@ func _hud() -> void:
         draw_arc(Vector2(410,1164),27,-PI/2,-PI/2 + TAU*game.hold_timer/RailGame.HOLD_TIME,64,PAPER,4,true)
     label("Стоп  %.1f с" % game.hold_timer if frozen else "Стоп-время  ×%d" % game.holds,Vector2(546,1163),28,color,800,212)
 
+func _exchange_banner_text() -> Array[String]:
+    if game.finished:
+        return []
+    match game.exchange_phase:
+        "warning": return ["Скоро обмен станций", "До паузы: %d с · рейсов: %d" % [ceili(game.exchange_seconds_left()),game.exchange_departures_left()]]
+        "draining": return ["Обмен после последнего поезда", "Заверши текущие рейсы"]
+        "animation": return ["Станции меняются местами", "До завершения: %.1f с" % game.exchange_seconds_left()]
+    if game.exchange_count > 0 and board.swap_age < 4.4:
+        return ["Станции поменялись!", "Сверь новые знаки"]
+    return []
+
+func _exchange_banner(y: float, words: Array[String]) -> void:
+    box(Rect2(36,y-37,648,74),WATER.lerp(PAPER,0.65),29,WATER.darkened(0.10),3)
+    var pairs: Array = game.exchange_pairs()
+    if pairs.size()==2:
+        exchange_marks(pairs[0],Vector2(112,y-18),14.5,36)
+        exchange_marks(pairs[1],Vector2(112,y+18),14.5,36)
+    elif pairs.size()==1:
+        exchange_marks(pairs[0],Vector2(112,y),21,38)
+    label(words[0],Vector2(188,y-14),28,INK,800,470,HORIZONTAL_ALIGNMENT_LEFT)
+    label(words[1],Vector2(188,y+17),24,MUTED,700,470,HORIZONTAL_ALIGNMENT_LEFT)
+
 func _sync_board_buttons() -> void:
     # Click geometry follows the eased camera every frame, including a tap
     # between game updates. Fixed junctions and locked paths have no hotspot.
     for key in buttons.keys():
         if str(key).begins_with("J") or str(key).begins_with("stamp_"):
             buttons.erase(key)
+    if game.exchange_phase == "animation":
+        buttons.erase("hold")
+        return
     for id in board.visible_switch_ids():
         if board.guide == "" or board.guide == id:
             buttons[id] = board.hit_rect(board.positions[id])
@@ -758,7 +848,7 @@ func _sync_board_buttons() -> void:
 func _queue() -> void:
     var upcoming := game.next_target()
     if upcoming == "":
-        label("Новые поезда скоро" if game.is_endless() else "Все в пути",Vector2(174,1164),28,MUTED,700,315)
+        label("Пауза для обмена" if game.exchange_phase in ["draining","animation"] else ("Новые поезда скоро" if game.is_endless() else "Все в пути"),Vector2(174,1164),28,MUTED,700,315)
         return
     var side: String = LevelData.ENTRY_NAMES[game.wave[game.next_spawn].entry]
     label("%s   ·   %.1f с" % [side,game.next_arrival_in()],Vector2(49,1130),26,INK if game.warning_entry() != "" else MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
@@ -927,7 +1017,9 @@ func _brief() -> void:
     label(game.config.title,Vector2(360,312),60,INK,800,651)
     var center := Vector2(360,566)
     box(Rect2(68,418,584,296),WATER.lerp(PAPER,0.52),50)
-    if selected_level in [7,9]:
+    if selected_level == 19:
+        _exchange_lesson(center)
+    elif selected_level in [7,9]:
         _practice_lesson(center)
     else:
         _diagram(center)
@@ -938,12 +1030,54 @@ func _brief() -> void:
         label("Станции сменили места. Смотри на фигуры.",Vector2(360,941),26,MUTED,700,650)
     elif selected_level == 5:
         label("Следи за кольцом у входа на линию.",Vector2(360,941),26,MUTED,700,650)
-    if selected_level not in [7,9] or lesson_step == 2:
+    if _lesson_ready():
         _button("primary",1070,"Поехали","play",true)
     elif selected_level == 7 and lesson_step == 0:
         _button("lesson_switch",1070,"Перевести стрелку","play",true)
     elif selected_level == 9 and lesson_step == 0:
         _button("lesson_tunnel",1070,"В тоннель","play",true)
+    elif selected_level == 19 and lesson_step == 0:
+        _button("lesson_swap",1070,"Посмотреть обмен","play",true)
+    elif selected_level == 19 and lesson_step == 2:
+        _button("lesson_swap_again",1070,"Посмотреть ещё раз","retry")
+
+func _exchange_lesson(p: Vector2) -> void:
+    var order: Array = game.config.order
+    var pairs := [[order[0],order[3]],[order[1],order[2]]]
+    if lesson_step == 2:
+        label("Куда теперь едет этот поезд?",p-Vector2(0,104),30,INK,800,550)
+        station_token(str(order[0]),p-Vector2(0,40),34)
+        for i in range(2):
+            var center := p + Vector2(-140+280*i,63)
+            var key := "lesson_swap_left" if i == 0 else "lesson_swap_right"
+            var rect := Rect2(center-Vector2(118,44),Vector2(236,88))
+            buttons[key] = rect
+            box(rect,FAINT if hover==key else PAPER,30,INK,3)
+            arrow(center-Vector2(80,0),Vector2.LEFT if i==0 else Vector2.RIGHT,15,INK,5)
+            label("Левая ветка" if i==0 else "Правая ветка",center+Vector2(19,0),24,INK,800,164)
+        if lesson_wrong:
+            label("Этот знак переехал. Попробуй ещё раз.",Vector2(360,941),27,MUTED,700,650)
+        return
+    var t := 0.0 if lesson_step==0 else (clampf(lesson_time,0.0,1.0) if lesson_step==1 else 1.0)
+    var eased := t*t*(3.0-2.0*t)
+    for i in range(2):
+        var center := p+Vector2(0,-72+132*i)
+        var left := center-Vector2(155,0)
+        var right := center+Vector2(155,0)
+        arrow(center-Vector2(0,13),Vector2.RIGHT,28,BLUE,6)
+        arrow(center+Vector2(0,13),Vector2.LEFT,28,BLUE,6)
+        if lesson_step == 1:
+            ring(left,38,Color(MUTED,0.30),3)
+            ring(right,38,Color(MUTED,0.30),3)
+        station_token(str(pairs[i][0]),left.lerp(right,eased)-Vector2(0,28*sin(PI*t)),33)
+        station_token(str(pairs[i][1]),right.lerp(left,eased)+Vector2(0,28*sin(PI*t)),33)
+        label(str(i+1),left+Vector2(0,43),21,MUTED,700)
+        label(str(4-i),right+Vector2(0,43),21,MUTED,700)
+    if lesson_step==0:
+        buttons.practice_swap = Rect2(68,418,584,296)
+        label("Сначала предупреждение. Затем обмен.",Vector2(360,941),27,MUTED,700,650)
+    elif lesson_step==3:
+        label("Верно! Сверяй новые знаки после обмена.",Vector2(360,941),28,GREEN.darkened(0.35),800,630)
 
 func _practice_lesson(p: Vector2) -> void:
     if selected_level == 7:

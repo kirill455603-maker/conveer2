@@ -30,7 +30,7 @@ func _dispatch(game: Game) -> void:
             game.toggle_switch(fork)
 
 func _play(game: Game, seed_value: int, step: int) -> void:
-    game.reset_endless(seed_value)
+    game.reset_endless(seed_value,18) # Preserve the expansion-only geometry invariant.
     expect(game.network_stage() == 1, "starts with smallest network")
     expect(game.active_station_ids() == game.config.order.slice(0,2), "start only two connected destinations")
     expect(game.active_entry_ids() == ["SPAWN"], "start only central incoming line")

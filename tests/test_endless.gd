@@ -42,7 +42,7 @@ func _dispatch(game: Game) -> void:
 
 func _run_seed(game: Game, seed_value: int, step: int, target := 260) -> Dictionary:
     simulations += 1
-    game.reset_endless(seed_value)
+    game.reset_endless(seed_value,18) # Six learned rules; exchange unlock tested separately.
     var start_order: Dictionary = game.positions.duplicate(true)
     var last_count := 0
     var prev_score := 0
@@ -123,7 +123,7 @@ func run() -> void:
     board.queue_redraw()
     await process_frame
     await process_frame
-    game.reset_endless(77)
+    game.reset_endless(77,18)
     board.reset()
     for i in range(6000):
         if game.finished:

@@ -3,13 +3,21 @@ extends RefCounted
 signal map_changed
 signal network_expanded(stage: int)
 signal arrival(station: String, points: int)
+signal exchange_changed(phase: String)
 
 const HOLD_TIME := 2.4
+const EXCHANGE_ANIMATION_TIME := 1.8
+const ENDLESS_EXCHANGE_FIRST := 120
+const ENDLESS_EXCHANGE_INTERVAL := 48
+const ENDLESS_EXCHANGE_LEAD := 3
+const CAMPAIGN_EXCHANGE_LEAD := 2
 const LevelData = preload("res://scripts/levels.gd")
 const Route = preload("res://scripts/route.gd")
 const STATIONS = LevelData.STATIONS
 const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
 const WARNING_TIME := 1.6
+# Extra frame-safe recognition time after a station has visibly moved.
+const EXCHANGE_RESTART_NOTICE := WARNING_TIME + 0.12
 const MIN_GAP := 1.25
 const ENDLESS_LOOKAHEAD := 12
 const ENDLESS_MAX_STAGE := 8
@@ -47,6 +55,15 @@ var lives: int = 1
 var finished: bool = false
 var won: bool = false
 var swapped := false
+# A deterministic exchange never modifies any live train or physical track.
+# warning: countdown to cutoff; draining: existing traffic still moving;
+# animation: empty network, actual identity exchange made, active time frozen.
+var exchange_phase := "idle"
+var exchange_count: int = 0
+var _exchange_boundary: int = 0
+var _exchange_plan: Array = []
+var _last_exchange_plan: Array = []
+var _exchange_animation_left: float = 0.0
 var mail_count := 0
 var charge_until := 0.0
 var revived := false
@@ -184,10 +201,18 @@ func reset_challenge(layout: Dictionary) -> void:
     _endless_last_target = ""
     _endless_at = 0.0
     _endless_crossings.clear()
+    exchange_phase = "idle"
+    exchange_count = 0
+    _exchange_boundary = 0
+    _exchange_plan.clear()
+    _last_exchange_plan.clear()
+    _exchange_animation_left = 0.0
     config = layout.duplicate(true)
     level_number = config.number
     _build_tracks(config["order"])
     wave = config["wave"].duplicate(true)
+    if exchange_unlocked():
+        _exchange_boundary = ENDLESS_EXCHANGE_FIRST if is_endless() else LevelData.SWAP_AFTER
     if not is_endless():
         _space_arrivals()
     trains.clear()
@@ -226,6 +251,121 @@ func reset_endless(seed_value: int, completed_campaign: int = LevelData.MAX_LEVE
 
 func is_endless() -> bool:
     return config.get("continuous", false)
+
+func exchange_unlocked() -> bool:
+    if is_endless():
+        return int(config.get("campaign_completed",0)) >= 19
+    return bool(config.get("swap",false)) and wave.size() > LevelData.SWAP_AFTER
+
+func exchange_pairs() -> Array:
+    return _exchange_plan.duplicate(true)
+
+func exchange_departures_left() -> int:
+    return maxi(0,_exchange_boundary-spawned_count()) if exchange_phase == "warning" else 0
+
+func exchange_seconds_left() -> float:
+    if exchange_phase == "animation":
+        return _exchange_animation_left
+    if exchange_phase == "warning":
+        var last_index := _exchange_boundary-_wave_offset-1
+        if last_index >= next_spawn and last_index < wave.size():
+            return maxf(0.0,float(wave[last_index].at)-elapsed)
+    return 0.0
+
+func _set_exchange_phase(phase: String) -> void:
+    if exchange_phase != phase:
+        exchange_phase = phase
+        exchange_changed.emit(phase)
+
+func _plan_exchange() -> void:
+    _exchange_plan.clear()
+    if not is_endless():
+        # Legacy campaign timetable anticipates the four platforms reversing.
+        _exchange_plan = [[config.order[0],config.order[3]],[config.order[1],config.order[2]]]
+        return
+    var left: Array[String] = []
+    var right: Array[String] = []
+    for id in active_station_ids():
+        if child_for_target("J1",id) == "J2":
+            left.append(id)
+        else:
+            right.append(id)
+    # Separate deterministic choice, independent of the train-generation RNG.
+    var seed_value: int = int(config.seed)
+    var l := posmod(seed_value + exchange_count*3,left.size())
+    var r := posmod(seed_value + exchange_count*5+1,right.size())
+    var pair := [left[l],right[r]]
+    if not _last_exchange_plan.is_empty() and pair[0] in _last_exchange_plan[0] and pair[1] in _last_exchange_plan[0]:
+        pair[1] = right[(r+1)%right.size()]
+    _exchange_plan = [pair]
+
+func _update_exchange_phase() -> void:
+    if _exchange_boundary <= 0 or exchange_phase == "animation":
+        return
+    var lead := ENDLESS_EXCHANGE_LEAD if is_endless() else CAMPAIGN_EXCHANGE_LEAD
+    var left := _exchange_boundary-spawned_count()
+    if left <= 0:
+        if exchange_phase == "idle":
+            _plan_exchange()
+            _set_exchange_phase("warning")
+        _set_exchange_phase("draining")
+    elif left <= lead:
+        if exchange_phase == "idle":
+            _plan_exchange()
+        _set_exchange_phase("warning")
+    elif exchange_phase == "draining" or exchange_phase == "warning":
+        # Campaign revival may reissue trains from before the cutoff.
+        _set_exchange_phase("idle")
+
+func _apply_exchange() -> void:
+    # All pre-cutoff trains have resolved. Keep the actual Route objects at
+    # their physical platform positions and rekey only station identities.
+    if not trains.is_empty() or exchange_phase != "draining":
+        return
+    for pair: Array in _exchange_plan:
+        var a: String = pair[0]
+        var b: String = pair[1]
+        var old_position: Vector2 = positions[a]
+        positions[a] = positions[b]
+        positions[b] = old_position
+        var old_track: Route = tracks[a]
+        tracks[a] = tracks[b]
+        tracks[b] = old_track
+        for id in switch_ids():
+            var children: Array = routes[id]
+            for i in range(children.size()):
+                if children[i] == a:
+                    children[i] = b
+                elif children[i] == b:
+                    children[i] = a
+    _last_exchange_plan = _exchange_plan.duplicate(true)
+    exchange_count += 1
+    swapped = true
+    if is_endless():
+        _reveal_endless_network()
+    _exchange_animation_left = EXCHANGE_ANIMATION_TIME
+    exchange_phase = "animation"
+    map_changed.emit()
+    exchange_changed.emit(exchange_phase)
+
+func _finish_exchange() -> void:
+    if is_endless():
+        _exchange_boundary += ENDLESS_EXCHANGE_INTERVAL
+        # All old specs were generated only up to the cutoff and consumed.
+        # Rebuild the predictive timetable for new destinations/side entries.
+        _endless_bag.clear()
+        _endless_crossings.clear()
+        var interval := 3.8 - 0.23 * (_endless_stage(spawned_count())-1)
+        _endless_at = elapsed + EXCHANGE_RESTART_NOTICE - interval
+        _refill_endless()
+    else:
+        _exchange_boundary = 0
+        if next_spawn < wave.size():
+            var delay := maxf(0.0,elapsed+EXCHANGE_RESTART_NOTICE-float(wave[next_spawn].at))
+            for i in range(next_spawn,wave.size()):
+                wave[i].at += delay
+    _exchange_animation_left = 0.0
+    _set_exchange_phase("idle")
 
 func network_stage() -> int:
     return _network_stage if is_endless() else NETWORK_THRESHOLDS.size()+1
@@ -276,7 +416,12 @@ func active_track_ids() -> Array[String]:
     return result
 
 func preview_count() -> int:
-    return wave.size() - next_spawn
+    if exchange_phase in ["draining","animation"]:
+        return 0
+    var count := wave.size()-next_spawn
+    if _exchange_boundary > 0:
+        count = mini(count,maxi(0,_exchange_boundary-spawned_count()))
+    return count
 
 func spawned_count() -> int:
     return _wave_offset + next_spawn
@@ -381,6 +526,8 @@ func _refill_endless() -> void:
     # Do not generate any train into an unrevealed network. The previous
     # timetable can shorten near the extension; its next departure never vanishes.
     while wave.size() < ENDLESS_LOOKAHEAD:
+        if _exchange_boundary > 0 and _wave_offset + wave.size() >= _exchange_boundary:
+            break
         if _network_stage <= NETWORK_THRESHOLDS.size() and _wave_offset + wave.size() >= NETWORK_THRESHOLDS[_network_stage-1]:
             break
         _append_endless()
@@ -412,12 +559,12 @@ func _space_arrivals() -> void:
             last[id] = spec.at + crossings[id]
 
 func warning_entry() -> String:
-    if next_spawn == wave.size() or next_arrival_in() > WARNING_TIME:
+    if preview_count() == 0 or next_arrival_in() > WARNING_TIME:
         return ""
     return wave[next_spawn].entry
 
 func toggle_switch(id: String) -> void:
-    if finished or not switches.has(id) or (is_endless() and id not in active_switch_ids()):
+    if finished or exchange_phase == "animation" or not switches.has(id) or (is_endless() and id not in active_switch_ids()):
         return
     switches[id] = 1 - int(switches[id])
     if config.linked and id != "J1":
@@ -437,6 +584,8 @@ func destinations(train: Dictionary) -> Array:
     return [train.target]
 
 func preview(index: int) -> Array:
+    if index < 0 or index >= wave.size() or index >= next_spawn+preview_count():
+        return []
     var spec := wave[index]
     if not spec.transfer:
         return [spec.target]
@@ -464,7 +613,7 @@ func stamp_mail(id: int) -> bool:
     return false
 
 func use_hold() -> bool:
-    if finished or holds <= 0 or hold_timer > 0.0:
+    if finished or exchange_phase == "animation" or holds <= 0 or hold_timer > 0.0:
         return false
     holds -= 1
     hold_timer = HOLD_TIME
@@ -502,6 +651,7 @@ func revive() -> bool:
         for i in range(next_spawn,wave.size()):
             wave[i].at += delay
         trains.clear()
+    _update_exchange_phase()
     return true
 
 func _has_stranded_train() -> bool:
@@ -519,6 +669,11 @@ func advance(delta: float) -> void:
     if finished:
         return
     var dt: float = clampf(delta, 0.0, 0.15)
+    if exchange_phase == "animation":
+        _exchange_animation_left = maxf(0.0,_exchange_animation_left-dt)
+        if _exchange_animation_left <= 0.0:
+            _finish_exchange()
+        return
     if hold_timer > 0.0:
         var frozen := minf(hold_timer, dt)
         hold_timer -= frozen
@@ -526,7 +681,7 @@ func advance(delta: float) -> void:
         if dt <= 0.0:
             return
     elapsed += dt
-    while next_spawn < wave.size() and float(wave[next_spawn]["at"]) <= elapsed:
+    while next_spawn < wave.size() and (_exchange_boundary <= 0 or spawned_count() < _exchange_boundary) and float(wave[next_spawn]["at"]) <= elapsed:
         var spec: Dictionary = wave[next_spawn]
         trains.append({
             "id": spawned_count(),
@@ -543,6 +698,7 @@ func advance(delta: float) -> void:
         next_spawn += 1
     if is_endless() and next_spawn > 0:
         _refill_endless()
+    _update_exchange_phase()
     var remaining_trains: Array[Dictionary] = []
     for i in range(trains.size()):
         var train := trains[i]
@@ -555,13 +711,9 @@ func advance(delta: float) -> void:
     trains = remaining_trains
     if not finished:
         _check_collisions()
-        if config.swap and not swapped and processed == LevelData.SWAP_AFTER and trains.is_empty():
-            swapped = true
-            var order: Array = config.order.duplicate()
-            order.reverse()
-            _build_tracks(order)
-            map_changed.emit()
-    if not is_endless() and not finished and next_spawn == wave.size() and trains.is_empty():
+        if exchange_phase == "draining" and trains.is_empty() and processed >= _exchange_boundary:
+            _apply_exchange()
+    if not is_endless() and not finished and exchange_phase != "animation" and next_spawn == wave.size() and trains.is_empty():
         finished = true
         won = mistakes < lives
 
@@ -633,12 +785,12 @@ func train_position(train: Dictionary) -> Vector2:
     return path.at(path.length * train.progress)
 
 func next_target() -> String:
-    if next_spawn >= wave.size():
+    if preview_count() == 0:
         return ""
     return str(wave[next_spawn]["target"])
 
 func next_arrival_in() -> float:
-    if next_spawn >= wave.size():
+    if preview_count() == 0:
         return 0.0
     return maxf(0.0, float(wave[next_spawn]["at"]) - elapsed)
 

@@ -38,6 +38,10 @@ jobs:
           timeout 60s godot --headless --path . -s res://tests/test_network_expansion.gd
           timeout 90s godot --headless --path . -s res://tests/test_endless_growth.gd
           timeout 90s godot --headless --path . -s res://tests/test_endless_curves.gd
+          timeout 150s godot --headless --path . -s res://tests/test_station_exchanges.gd
+          timeout 90s godot --headless --path . -s res://tests/test_station_exchange_ui.gd
+          timeout 90s godot --headless --path . -s res://tests/test_station_exchange_motion.gd
+          timeout 90s godot --headless --path . -s res://tests/test_shift_grid.gd
           timeout 60s godot --headless --path . -s res://tests/test_endless_layout.gd
           timeout 60s godot --headless --path . -s res://tests/test_ad_policy.gd
           timeout 60s godot --headless --path . -s res://tests/test_ad_bridge.gd
