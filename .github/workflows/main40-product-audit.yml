@@ -17,11 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Verify the exact current main runtime
         run: |
-          test "$(git rev-parse HEAD^)" = 8a3c7ae55079142cdbd5bfadcfe68f7bb47e0743
-          git diff --exit-code HEAD^ HEAD -- scripts scenes project.godot export_presets.cfg fonts
+          base=8a3c7ae55079142cdbd5bfadcfe68f7bb47e0743
+          git -c safe.directory="$GITHUB_WORKSPACE" merge-base --is-ancestor "$base" HEAD
+          changed="$(git -c safe.directory="$GITHUB_WORKSPACE" diff --name-only "$base" HEAD)"
+          test "$changed" = "$(printf '%s\n' .github/workflows/main40-product-audit.yml tests/capture_main40_audit.gd)"
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --exit-code "$base" HEAD -- scripts scenes project.godot export_presets.cfg fonts
       - name: Install native screenshot dependencies
         run: |
           apt-get update
