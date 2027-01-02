@@ -75,22 +75,72 @@ func _capture() -> void:
     print("EXCHANGE_CAPTURE_OK: %d captures %s; rendered=%s" % [captures.size(),str(captures),str(not headless)])
     quit()
 
-# Every small-screen PNG is a new native viewport capture, not a rescaled
-# 720px mock. EXPAND matches the game's portrait content scaling on tall phones.
+# Every small-screen PNG is a new physical X11 framebuffer capture, not a
+# rescaled 720px mock. EXPAND matches the game's portrait content scaling.
+# Godot's CanvasItems viewport texture size is scaled metadata at non-native
+# content sizes; the X11 client's physical dimensions are authoritative.
 func _resize_capture(width: int, height: int, expand: bool) -> bool:
     if headless:
         return _fail("Native viewport resize requested in headless mode")
     root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND if expand else Window.CONTENT_SCALE_ASPECT_KEEP
+    root.min_size = Vector2i(1,1)
+    root.borderless = true # only the actual client area is captured, no desktop chrome
+    root.position = DisplayServer.screen_get_position(root.current_screen)+Vector2i(16,16)
     root.size = Vector2i(width,height)
     capture_size = Vector2i(width,height)
+    var reference: bool = capture_size == Vector2i(WIDTH,HEIGHT)
     for _i in range(FPS*2):
         await process_frame
         await RenderingServer.frame_post_draw
-        if root.size == capture_size and root.get_texture().get_width() == width and root.get_texture().get_height() == height:
+        var client: Vector2i = DisplayServer.window_get_size()
+        var texture_ok: bool = not reference or (root.get_texture().get_width() == width and root.get_texture().get_height() == height)
+        if root.size == capture_size and client == capture_size and texture_ok:
             break
-    if root.size != capture_size or root.get_texture().get_width() != width or root.get_texture().get_height() != height:
-        return _fail("Actual framebuffer failed to resize to %s" % str(capture_size))
-    print("EXCHANGE_CAPTURE_VIEWPORT: window=%s viewport=%s" % [str(root.size),str(root.get_texture().get_size())])
+    var native_size: Vector2i = DisplayServer.window_get_size()
+    var tex: Vector2 = root.get_texture().get_size()
+    if root.size != capture_size or native_size != capture_size or (reference and tex != Vector2(capture_size)):
+        return _fail("Physical size mismatch requested=%s window=%s X11-client=%s texture-metadata=%s min=%s" % [
+            str(capture_size),str(root.size),str(native_size),str(tex),str(root.min_size)
+        ])
+    print("EXCHANGE_CAPTURE_VIEWPORT: window=%s X11-client=%s texture-metadata=%s method=%s" % [
+        str(root.size),str(native_size),str(tex),"viewport" if reference else "x11grab"
+    ])
+    return true
+
+# Read the actual visible X11 client area at its physical dimensions. This
+# avoids treating Godot's scaled viewport texture metadata as screen pixels.
+# The same game scene is live; FFmpeg only performs native frame readback.
+func _small_framebuffer_png(name: String) -> bool:
+    if DisplayServer.get_name().to_lower() != "x11":
+        return _fail("Physical small-screen screenshot requires real X11 display")
+    var native_size: Vector2i = DisplayServer.window_get_size()
+    var screen: int = root.current_screen
+    var screen_origin: Vector2i = DisplayServer.screen_get_position(screen)
+    var screen_size: Vector2i = DisplayServer.screen_get_size(screen)
+    var client_pos: Vector2i = DisplayServer.window_get_position()
+    var rect := Rect2i(client_pos-screen_origin,native_size)
+    if native_size != capture_size or root.size != capture_size or not Rect2i(Vector2i.ZERO,screen_size).encloses(rect):
+        return _fail("Physical client is not fully visible at requested size: size=%s rect=%s screen=%s" % [
+            str(native_size),str(rect),str(screen_size)
+        ])
+    var display := OS.get_environment("DISPLAY")
+    if display.is_empty():
+        return _fail("No DISPLAY for native X11 framebuffer readback")
+    var path := ProjectSettings.globalize_path(OUT + "/" + name + ".png")
+    var args := PackedStringArray(["-nostdin","-y","-v","error","-f","x11grab","-draw_mouse","0",
+        "-framerate","15","-video_size","%dx%d" % [native_size.x,native_size.y],
+        "-i","%s+%d,%d" % [display,rect.position.x,rect.position.y],
+        "-frames:v","1","-c:v","png","-threads","1",path])
+    var output: Array = []
+    var status := OS.execute("ffmpeg",args,output,true)
+    if status != 0:
+        return _fail("Native X11 capture failed (%d): %s" % [status,str(output)])
+    var image := Image.load_from_file(path)
+    if image == null or image.is_empty() or image.get_size() != capture_size:
+        return _fail("Native X11 capture did not contain exact physical pixels: " + name)
+    print("EXCHANGE_FRAMEBUFFER_CAPTURE name=%s method=x11grab client=%s rect=%s png=%s texture-metadata=%s" % [
+        name,str(native_size),str(rect),str(image.get_size()),str(root.get_texture().get_size())
+    ])
     return true
 
 func _new_profile(completed: int, name: String) -> bool:
@@ -157,11 +207,15 @@ func _shot(suffix: String, verify: Callable) -> bool:
         return _fail("Expected state not present in the displayed frame: " + suffix)
     var name := profile_name + "-" + suffix
     if not headless:
-        var image: Image = root.get_texture().get_image()
-        if image == null or image.is_empty() or image.get_width() != capture_size.x or image.get_height() != capture_size.y:
-            return _fail("Screenshot does not match actual native viewport %s: %s" % [str(capture_size),name])
-        if image.save_png(OUT + "/" + name + ".png") != OK:
-            return _fail("Failed saving actual viewport PNG: " + name)
+        if capture_size != Vector2i(WIDTH,HEIGHT):
+            if not _small_framebuffer_png(name):
+                return false
+        else:
+            var image: Image = root.get_texture().get_image()
+            if image == null or image.is_empty() or image.get_size() != capture_size:
+                return _fail("Reference screenshot does not match actual native viewport %s: %s" % [str(capture_size),name])
+            if image.save_png(OUT + "/" + name + ".png") != OK:
+                return _fail("Failed saving actual reference viewport PNG: " + name)
     captures.append(name)
     if ui.mode == "brief":
         print("EXCHANGE_SHOT name=%s lesson_step=%d lesson_time=%.2f" % [name,ui.lesson_step,ui.lesson_time])

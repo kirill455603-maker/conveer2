@@ -68,7 +68,10 @@ jobs:
           for size in 320x568 393x852; do
             test -s "build/station-exchanges/novice-list-top-$size.png"
             test -s "build/station-exchanges/novice-list-bottom-$size.png"
+            grep -q "^EXCHANGE_FRAMEBUFFER_CAPTURE name=novice-list-top-$size method=x11grab " build/station-exchanges/capture.log
+            grep -q "^EXCHANGE_FRAMEBUFFER_CAPTURE name=novice-list-bottom-$size method=x11grab " build/station-exchanges/capture.log
           done
+          test "$(grep -c '^EXCHANGE_FRAMEBUFFER_CAPTURE .*method=x11grab ' build/station-exchanges/capture.log)" -eq 4
           grep -q '^EXCHANGE_LESSON_OK:' build/station-exchanges/capture.log
           for state in initial preview quiz wrong-free-retry completed; do
             test -s "build/station-exchanges/campaign19-fixture18-lesson-$state.png"
