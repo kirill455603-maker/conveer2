@@ -51,6 +51,19 @@ var spread := 0.0
 var headroom := 0.0
 var buttons := {}
 var hover := ""
+const SHIFT_TOP := 156.0
+const SHIFT_BOTTOM := 1160.0
+const SHIFT_BLOCK := 686.0
+const SHIFT_ROW := 110.0
+const SHIFT_STRIDE := 122.0
+const SHIFT_HEADER := 62.0
+const SHIFT_DRAG_THRESHOLD := 14.0
+var shift_scroll := 0.0
+var shift_press_active := false
+var shift_dragging := false
+var shift_press_pos := Vector2.ZERO
+var shift_press_scroll := 0.0
+var shift_press_key := ""
 var help_from := "menu"
 var clock := 0.0
 var tutorial_done := false
@@ -76,6 +89,10 @@ func _ready() -> void:
 
 func _layout() -> void:
     origin = ((size - REFERENCE) * 0.5).round()
+    shift_scroll = clampf(shift_scroll, 0.0, _shift_scroll_max())
+    shift_press_active = false
+    shift_dragging = false
+    shift_press_key = ""
     spread = clampf(origin.x, 0, 563)
     headroom = clampf(origin.y * 0.6, 0, 115)
     board.layout(spread)
@@ -87,6 +104,11 @@ func _layout() -> void:
 func _show_screen(screen: String) -> void:
     if screen in ["paused", "result"]:
         _save_endless_record()
+    if screen == "levels" and mode != "levels":
+        shift_scroll = clampf(floori(float(selected_level-1)/5.0)*SHIFT_BLOCK, 0.0, _shift_scroll_max())
+    shift_press_active = false
+    shift_dragging = false
+    shift_press_key = ""
     mode = screen
     screen_age = 0.0
     buttons.clear()
@@ -223,6 +245,9 @@ func _guide_first_switch() -> void:
 func _notification(what: int) -> void:
     if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_WM_CLOSE_REQUEST]:
         _save_endless_record()
+        shift_press_active = false
+        shift_dragging = false
+        shift_press_key = ""
     if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED] and mode == "playing" and not game.finished:
         _show_screen("paused")
     if what == NOTIFICATION_WM_GO_BACK_REQUEST:
@@ -256,6 +281,14 @@ func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         if event.keycode == KEY_ESCAPE:
             _back()
+        elif mode == "levels" and event.keycode in [KEY_UP,KEY_DOWN,KEY_PAGEUP,KEY_PAGEDOWN,KEY_HOME,KEY_END]:
+            match event.keycode:
+                KEY_UP: _set_shift_scroll(shift_scroll-120.0)
+                KEY_DOWN: _set_shift_scroll(shift_scroll+120.0)
+                KEY_PAGEUP: _set_shift_scroll(shift_scroll-(SHIFT_BOTTOM-SHIFT_TOP)*0.82)
+                KEY_PAGEDOWN: _set_shift_scroll(shift_scroll+(SHIFT_BOTTOM-SHIFT_TOP)*0.82)
+                KEY_HOME: _set_shift_scroll(0.0)
+                KEY_END: _set_shift_scroll(_shift_scroll_max())
         elif mode == "brief" and selected_level in [7,9,19] and not _lesson_ready():
             if event.keycode in [KEY_ENTER, KEY_SPACE] and lesson_step == 0:
                 _act("lesson_switch" if selected_level == 7 else ("lesson_tunnel" if selected_level == 9 else "lesson_swap"))
@@ -278,6 +311,9 @@ func _input(event: InputEvent) -> void:
 
 func _gui_input(event: InputEvent) -> void:
     if not (event is InputEventMouseButton or event is InputEventMouseMotion):
+        return
+    if mode == "levels":
+        _levels_input(event)
         return
     if mode == "playing":
         _sync_board_buttons()
@@ -645,75 +681,155 @@ func _challenge_card(key: String, y: int, accent: Color, glyph: String, title: S
     label(record,Vector2(88,y+177),27,accent.darkened(0.34),800,541,HORIZONTAL_ALIGNMENT_LEFT)
 
 # Every shift previews its actual name, including locked routes.
-func _shift_title_lines(n: int) -> PackedStringArray:
-    var title: String = LevelData.TITLES[n-1]
-    var width := 134.0 if n%5 == 0 or n%5 == 1 else 142.0
-    if face(700).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,24).x <= width:
-        return PackedStringArray([title])
-    var words := title.split(" ", false)
-    if words.size() <= 2:
-        return words
-    var first := ""
-    var second := ""
-    for i in range(words.size()):
-        if i < ceili(float(words.size())/2.0):
-            first += ("" if first.is_empty() else " ")+words[i]
-        else:
-            second += ("" if second.is_empty() else " ")+words[i]
-    return PackedStringArray([first,second])
+func _shift_view() -> Rect2:
+    return Rect2(44,SHIFT_TOP,632,SHIFT_BOTTOM-SHIFT_TOP)
 
-func _shift_position(n: int) -> Vector2:
-    return Vector2(68+146*((n-1)%5),295+244*floori(float(n-1)/5.0))
+func _shift_scroll_max() -> float:
+    return maxf(0.0,4.0*SHIFT_BLOCK-26.0-(SHIFT_BOTTOM-SHIFT_TOP))
+
+func _set_shift_scroll(value: float) -> void:
+    var next := clampf(value,0.0,_shift_scroll_max())
+    if is_equal_approx(next,shift_scroll):
+        return
+    shift_scroll = next
+    hover = ""
+    queue_redraw()
+
+func _shift_title_lines(n: int) -> PackedStringArray:
+    # The wider route card fits every full official title at 36 design px.
+    return PackedStringArray([LevelData.TITLES[n-1]])
 
 func _shift_hit_rect(n: int) -> Rect2:
-    return Rect2(_shift_position(n)-Vector2(66,48),Vector2(132,188))
+    var district := floori(float(n-1)/5.0)
+    var row := (n-1)%5
+    return Rect2(44,SHIFT_TOP+district*SHIFT_BLOCK+SHIFT_HEADER+row*SHIFT_STRIDE-shift_scroll,632,SHIFT_ROW)
 
-func _draw_shift_title(n: int,p: Vector2,unlocked: bool) -> void:
-    var lines := _shift_title_lines(n)
-    var width := 134.0 if n%5 == 0 or n%5 == 1 else 142.0
-    var color := INK if unlocked else MUTED
-    if lines.size() == 1:
-        label(lines[0],p+Vector2(0,103),24,color,700,width)
-    else:
-        for i in range(lines.size()):
-            label(lines[i],p+Vector2(0,87+34*i),24,color,700,width)
+func _shift_position(n: int) -> Vector2:
+    return Vector2(96,_shift_hit_rect(n).get_center().y)
+
+func _shift_hit_at(p: Vector2) -> String:
+    if not _shift_view().has_point(p):
+        return ""
+    for n in range(1,mini(LevelData.MAX_LEVELS,int(progress_data.unlocked))+1):
+        var rect := _shift_hit_rect(n)
+        if _shift_view().encloses(rect) and rect.has_point(p):
+            return str(n)
+    return ""
+
+func _levels_input(event: InputEvent) -> void:
+    if not (event is InputEventMouseButton or event is InputEventMouseMotion):
+        return
+    var p: Vector2 = event.position-origin
+    if event is InputEventMouseMotion:
+        if shift_press_active:
+            if p.distance_to(shift_press_pos)>=SHIFT_DRAG_THRESHOLD:
+                shift_dragging = true
+            if shift_dragging:
+                _set_shift_scroll(shift_press_scroll-(p.y-shift_press_pos.y))
+                hover = ""
+                mouse_default_cursor_shape = CURSOR_ARROW
+                queue_redraw()
+            accept_event()
+        else:
+            var hit := _shift_hit_at(p)
+            if buttons.has("back") and buttons.back.has_point(p):
+                hit = "back"
+            if hover != hit:
+                hover = hit
+                mouse_default_cursor_shape = CURSOR_ARROW if hit=="" else CURSOR_POINTING_HAND
+                queue_redraw()
+        return
+    if not (event is InputEventMouseButton):
+        return
+    if event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP,MOUSE_BUTTON_WHEEL_DOWN]:
+        var direction := -1.0 if event.button_index==MOUSE_BUTTON_WHEEL_UP else 1.0
+        shift_press_active = false
+        shift_dragging = false
+        shift_press_key = ""
+        _set_shift_scroll(shift_scroll+direction*170.0*maxf(1.0,absf(event.factor)))
+        accept_event()
+        return
+    if event.button_index != MOUSE_BUTTON_LEFT:
+        return
+    if event.pressed:
+        shift_press_active = false
+        shift_dragging = false
+        shift_press_key = ""
+        if buttons.has("back") and buttons.back.has_point(p):
+            _act("back")
+            accept_event()
+        elif _shift_view().has_point(p):
+            shift_press_active = true
+            shift_press_pos = p
+            shift_press_scroll = shift_scroll
+            shift_press_key = _shift_hit_at(p)
+            accept_event()
+        return
+    if not shift_press_active:
+        return
+    var moved := p.distance_to(shift_press_pos)>=SHIFT_DRAG_THRESHOLD
+    var drag := shift_dragging or moved
+    if moved and not shift_dragging:
+        _set_shift_scroll(shift_press_scroll-(p.y-shift_press_pos.y))
+    var action := _shift_hit_at(p) if not drag else ""
+    var activate := action != "" and action == shift_press_key
+    shift_press_active = false
+    shift_dragging = false
+    shift_press_key = ""
+    queue_redraw()
+    accept_event()
+    if activate:
+        _act(action)
 
 func _levels() -> void:
-    _round_button("back",Vector2(76,80),"back")
-    label("Все смены",Vector2(151,78),49,INK,800,330,HORIZONTAL_ALIGNMENT_LEFT)
-    var stars := _stars()
-    shape("star",Vector2(538,80),23,YELLOW)
-    label("%d / 60" % stars,Vector2(620,78),29)
-    for row in range(4):
-        var y := 205 + row * 244
-        var tint: Color = [RED,BLUE,GREEN,YELLOW][row]
-        disk(Vector2(60,y),11,tint)
-        label(LevelData.DISTRICTS[row],Vector2(88,y),32,INK,800,300,HORIZONTAL_ALIGNMENT_LEFT)
-        draw_line(Vector2(68,y+90),Vector2(652,y+90),tint,10,true)
-        for col in range(5):
-            var n := 1 + row*5 + col
+    var view := _shift_view()
+    for district in range(4):
+        var top := SHIFT_TOP+district*SHIFT_BLOCK-shift_scroll
+        if top+SHIFT_BLOCK<SHIFT_TOP or top>SHIFT_BOTTOM:
+            continue
+        var tint: Color = [RED,BLUE,GREEN,YELLOW][district]
+        if top+SHIFT_HEADER>SHIFT_TOP and top<SHIFT_BOTTOM:
+            disk(Vector2(62,top+29),11,tint)
+            label(LevelData.DISTRICTS[district],Vector2(86,top+29),36,INK,800,400,HORIZONTAL_ALIGNMENT_LEFT)
+            label("%02d–%02d" % [district*5+1,district*5+5],Vector2(655,top+29),28,MUTED,700,140,HORIZONTAL_ALIGNMENT_RIGHT)
+        draw_line(_shift_position(district*5+1),_shift_position(district*5+5),tint,8,true)
+        for row in range(5):
+            var n := 1+district*5+row
+            var rect := _shift_hit_rect(n)
+            if not view.intersects(rect):
+                continue
             var p := _shift_position(n)
             var key := str(n)
-            var unlocked: bool = n <= progress_data.unlocked
-            var active := unlocked and (selected_level == n or hover == key)
-            disk(p,42,INK if active else PAPER)
-            ring(p,42,INK if unlocked else FAINT,5)
-            label("%02d" % n,p,32,PAPER if active else (INK if unlocked else MUTED),800)
+            var unlocked := n<=int(progress_data.unlocked)
+            var active := unlocked and (selected_level==n or hover==key)
+            box(rect,tint.lerp(PAPER,0.86) if active else PAPER,27,tint.darkened(0.18) if active else FAINT,3)
+            disk(p,34,INK if active else PAPER)
+            ring(p,34,tint.darkened(0.20) if unlocked else FAINT,4)
+            label("%02d"%n,p,33,PAPER if active else (INK if unlocked else MUTED),800)
+            label(_shift_title_lines(n)[0],Vector2(154,p.y),36,INK if unlocked else MUTED,700,397,HORIZONTAL_ALIGNMENT_LEFT)
             if unlocked:
-                buttons[key] = _shift_hit_rect(n)
+                if view.encloses(rect):
+                    buttons[key]=rect
                 for i in range(3):
-                    shape("star",p+Vector2((i-1)*29,60),10,YELLOW if i < int(_best(n).get("stars",0)) else FAINT)
+                    shape("star",Vector2(570+29*i,p.y),12,YELLOW if i<int(_best(n).get("stars",0)) else FAINT)
             else:
-                var badge := p+Vector2(31,30)
-                disk(badge,13,PAPER)
-                ring(badge,13,FAINT,2)
-                draw_arc(badge-Vector2(0,2),5,PI,TAU,16,MUTED,2,true)
-                box(Rect2(badge-Vector2(7,1),Vector2(14,9)),MUTED,3)
-            _draw_shift_title(n,p,unlocked)
-    var n := hover.to_int() if hover.is_valid_int() else selected_level
-    var best := int(_best(n).get("score",0))
-    var caption := "%s   ·   Рекорд %d" % [LevelData.TITLES[n-1],best] if best else "Нажми на смену, чтобы начать"
-    label(caption, Vector2(360,1195),26,MUTED,700,630)
+                icon("lock",Vector2(617,p.y),MUTED)
+    # Clip partially visible cards on the same custom canvas; fixed controls are painted last.
+    var extent := Rect2(-origin,size)
+    draw_rect(Rect2(extent.position,Vector2(extent.size.x,SHIFT_TOP-extent.position.y)),PAPER)
+    draw_rect(Rect2(Vector2(extent.position.x,SHIFT_BOTTOM),Vector2(extent.size.x,extent.end.y-SHIFT_BOTTOM)),PAPER)
+    var max_scroll := _shift_scroll_max()
+    if max_scroll>0.0:
+        var h := SHIFT_BOTTOM-SHIFT_TOP
+        var thumb_h := maxf(52.0,h*h/(h+max_scroll))
+        box(Rect2(684,SHIFT_TOP,6,h),FAINT,3)
+        box(Rect2(684,SHIFT_TOP+(h-thumb_h)*shift_scroll/max_scroll,6,thumb_h),MUTED.lerp(PAPER,0.24),3)
+    _round_button("back",Vector2(76,80),"back")
+    label("Все смены",Vector2(151,78),49,INK,800,330,HORIZONTAL_ALIGNMENT_LEFT)
+    shape("star",Vector2(538,80),23,YELLOW)
+    label("%d / 60" % _stars(),Vector2(620,78),29)
+    draw_line(Vector2(44,145),Vector2(676,145),FAINT,2,true)
+    label("Листай, чтобы увидеть будущие смены" if shift_scroll<max_scroll-1.0 else "Выбери доступную смену",Vector2(360,1202),28,MUTED,700,632)
 
 func _hud() -> void:
     draw_set_transform(origin - Vector2(0,headroom))

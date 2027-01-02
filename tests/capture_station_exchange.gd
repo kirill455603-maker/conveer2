@@ -14,6 +14,8 @@ var headless := false
 var failed := false
 var attempt := -1
 var captures: Array[String] = []
+var levels_capture_count := 0
+var capture_size := Vector2i(WIDTH,HEIGHT)
 var profile_name := ""
 var pairs: Array = []
 var before_positions := {}
@@ -34,16 +36,8 @@ func _capture() -> void:
     if headless:
         print("EXCHANGE_CAPTURE_HEADLESS: state and key-event logic only; no pixels or PNGs")
     else:
-        root.size = Vector2i(WIDTH,HEIGHT)
-        for _i in range(FPS*2):
-            await process_frame
-            await RenderingServer.frame_post_draw
-            if root.size == Vector2i(WIDTH,HEIGHT) and root.get_texture().get_width() == WIDTH and root.get_texture().get_height() == HEIGHT:
-                break
-        if root.size != Vector2i(WIDTH,HEIGHT) or root.get_texture().get_width() != WIDTH or root.get_texture().get_height() != HEIGHT:
-            _fail("Requested window and actual viewport did not become 720×1280")
+        if not await _resize_capture(WIDTH,HEIGHT,false):
             return
-        print("EXCHANGE_CAPTURE_VIEWPORT: window=%s viewport=%s" % [str(root.size),str(root.get_texture().get_size())])
         if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT)) != OK:
             _fail("Cannot create screenshot directory")
             return
@@ -51,17 +45,13 @@ func _capture() -> void:
         return
     if not await _click("levels","levels"):
         return
-    if not await _locked_level_input(2) or not await _locked_level_input(20):
-        return
-    if not await _shot("all-shifts-names",func(): return _levels_state(1)):
+    if not await _capture_novice_levels():
         return
     if not await _new_profile(18,"campaign19-fixture18"):
         return
     if not await _click("levels","levels"):
         return
-    if not await _locked_level_input(20):
-        return
-    if not await _shot("all-shifts-names",func(): return _levels_state(19)):
+    if not await _capture_veteran_levels():
         return
     if not await _click("19","brief"):
         return
@@ -79,11 +69,29 @@ func _capture() -> void:
         return
     if not await _dispatch_exchange():
         return
-    if captures.size() != 23:
-        _fail("Expected all twenty-three actual screen, lesson and exchange states")
+    if captures.size() != 21+levels_capture_count or levels_capture_count < (4 if headless else 8):
+        _fail("Expected every level-list state and all twenty-one original lesson/exchange states")
         return
     print("EXCHANGE_CAPTURE_OK: %d captures %s; rendered=%s" % [captures.size(),str(captures),str(not headless)])
     quit()
+
+# Every small-screen PNG is a new native viewport capture, not a rescaled
+# 720px mock. EXPAND matches the game's portrait content scaling on tall phones.
+func _resize_capture(width: int, height: int, expand: bool) -> bool:
+    if headless:
+        return _fail("Native viewport resize requested in headless mode")
+    root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND if expand else Window.CONTENT_SCALE_ASPECT_KEEP
+    root.size = Vector2i(width,height)
+    capture_size = Vector2i(width,height)
+    for _i in range(FPS*2):
+        await process_frame
+        await RenderingServer.frame_post_draw
+        if root.size == capture_size and root.get_texture().get_width() == width and root.get_texture().get_height() == height:
+            break
+    if root.size != capture_size or root.get_texture().get_width() != width or root.get_texture().get_height() != height:
+        return _fail("Actual framebuffer failed to resize to %s" % str(capture_size))
+    print("EXCHANGE_CAPTURE_VIEWPORT: window=%s viewport=%s" % [str(root.size),str(root.get_texture().get_size())])
+    return true
 
 func _new_profile(completed: int, name: String) -> bool:
     if is_instance_valid(ui):
@@ -150,15 +158,22 @@ func _shot(suffix: String, verify: Callable) -> bool:
     var name := profile_name + "-" + suffix
     if not headless:
         var image: Image = root.get_texture().get_image()
-        if image == null or image.is_empty() or image.get_width() != WIDTH or image.get_height() != HEIGHT:
-            return _fail("Screenshot is not an actual 720×1280 viewport: " + name)
+        if image == null or image.is_empty() or image.get_width() != capture_size.x or image.get_height() != capture_size.y:
+            return _fail("Screenshot does not match actual native viewport %s: %s" % [str(capture_size),name])
         if image.save_png(OUT + "/" + name + ".png") != OK:
             return _fail("Failed saving actual viewport PNG: " + name)
     captures.append(name)
     if ui.mode == "brief":
         print("EXCHANGE_SHOT name=%s lesson_step=%d lesson_time=%.2f" % [name,ui.lesson_step,ui.lesson_time])
     elif ui.mode == "levels":
-        print("EXCHANGE_SHOT name=%s mode=levels unlocked=%d names=%s" % [name,int(ui.progress_data.unlocked),str(LevelData.TITLES)])
+        levels_capture_count += 1
+        var rows: Array = _visible_rows()
+        var names: Array[String] = []
+        for n in rows:
+            names.append("%02d %s" % [n,LevelData.TITLES[n-1]])
+        print("EXCHANGE_SHOT name=%s mode=levels unlocked=%d viewport=%s visible_full=%s names=%s" % [
+            name,int(ui.progress_data.unlocked),str(capture_size),str(rows),str(names)
+        ])
     else:
         print("EXCHANGE_SHOT name=%s phase=%s elapsed=%.2f remaining=%.2f remaining_departures=%d trains=%d spawned=%d delivered=%d" % [
             name,game.exchange_phase,game.elapsed,game.exchange_seconds_left(),game.exchange_departures_left(),
@@ -167,44 +182,197 @@ func _shot(suffix: String, verify: Callable) -> bool:
         print("EXCHANGE_UI name=%s banner=%s highlights=%s" % [name,str(ui._exchange_banner_text()),str(ui.board.exchange_highlight_ids())])
     return true
 
+# Fully visible rows are the only actionable cards; partial ones are clipped
+# by the real scroll viewport. Record exact titles paired with their row IDs.
+func _visible_rows() -> Array[int]:
+    var result: Array[int] = []
+    var view: Rect2 = ui._shift_view()
+    for n in range(1,21):
+        if view.encloses(ui._shift_hit_rect(n)):
+            result.append(n)
+    return result
+
+func _send_level_mouse(event: InputEvent) -> void:
+    if headless:
+        ui._gui_input(event)
+    else:
+        root.push_input(event,true)
+
+func _wheel(down: bool) -> bool:
+    var previous: float = ui.shift_scroll
+    var p: Vector2 = ui._shift_view().get_center()+ui.origin
+    var event := InputEventMouseButton.new()
+    event.button_index = MOUSE_BUTTON_WHEEL_DOWN if down else MOUSE_BUTTON_WHEEL_UP
+    event.factor = 1.0
+    event.position = p
+    event.global_position = p
+    event.pressed = true
+    _send_level_mouse(event)
+    await _frame()
+    if ui.mode != "levels" or (down and ui.shift_scroll < previous) or (not down and ui.shift_scroll > previous):
+        return _fail("Real scroll wheel did not move in intended direction")
+    return true
+
+func _scroll_edge(bottom: bool) -> bool:
+    for _i in range(40):
+        var target: float = ui._shift_scroll_max() if bottom else 0.0
+        if absf(float(ui.shift_scroll)-target) <= 0.1:
+            return true
+        var previous: float = ui.shift_scroll
+        if not await _wheel(bottom):
+            return false
+        if is_equal_approx(previous,float(ui.shift_scroll)):
+            return _fail("Scroll wheel stopped before the list edge")
+    return _fail("Could not reach requested list edge through actual scrolling")
+
 func _locked_level_input(number: int) -> bool:
-    if ui.mode != "levels" or number <= int(ui.progress_data.unlocked):
-        return _fail("Locked-level input requires actual locked level")
+    if ui.mode != "levels" or number <= int(ui.progress_data.unlocked) or number not in _visible_rows():
+        return _fail("Locked-level input requires an actual fully visible locked row")
     var current_level: int = ui.selected_level
     var current_attempt: int = ui.attempt_id
-    # Use the actual new locked circle's on-screen coordinates, never call the
-    # numeric action directly (which would bypass real input hit testing).
-    var p: Vector2 = ui._shift_position(number)+ui.origin
-    for offset in [Vector2.ZERO,Vector2(0,103)]:
+    # Click both the badge and the named part of the actual card; do not call
+    # the numeric action directly (which would bypass real input hit testing).
+    var card: Rect2 = ui._shift_hit_rect(number)
+    for p0 in [ui._shift_position(number),card.get_center()]:
+        var p: Vector2 = p0+ui.origin
         for pressed in [true,false]:
             var event := InputEventMouseButton.new()
             event.button_index = MOUSE_BUTTON_LEFT
-            event.position = p+offset
-            event.global_position = p+offset
+            event.position = p
+            event.global_position = p
             event.pressed = pressed
-            if headless:
-                ui._gui_input(event)
-            else:
-                root.push_input(event,true)
+            _send_level_mouse(event)
         await process_frame
     if ui.mode != "levels" or ui.selected_level != current_level or ui.attempt_id != current_attempt:
-        return _fail("A locked circle allowed a new shift to start: %d" % number)
+        return _fail("A locked named row allowed a new shift to start: %d" % number)
     print("EXCHANGE_LEVELS_LOCKED profile=%s level=%d no_start=true" % [profile_name,number])
     return true
 
 func _levels_state(unlocked: int) -> bool:
     if ui.mode != "levels" or int(ui.progress_data.unlocked) != unlocked or LevelData.TITLES.size() != 20:
         return false
+    var rows := _visible_rows()
+    if rows.is_empty():
+        return false
     for i in range(1,21):
-        # The real screenshot lets the independent designer inspect every
-        # title; functionality must still keep all future shifts unclickable.
-        var lines: PackedStringArray = ui._shift_title_lines(i)
-        if " ".join(lines) != str(LevelData.TITLES[i-1]) or lines.size() < 1 or lines.size() > 2:
+        if str(LevelData.TITLES[i-1]).is_empty():
             return false
-        if (str(i) in ui.buttons) != (i <= unlocked):
+        # The single-column list draws the full source title; if the old
+        # title-lines helper is retained, independently reconstruct the text.
+        if ui.has_method("_shift_title_lines") and " ".join(ui._shift_title_lines(i)) != str(LevelData.TITLES[i-1]):
             return false
-        if i <= unlocked and ui.buttons[str(i)] != ui._shift_hit_rect(i):
+        var actionable := i <= unlocked and i in rows
+        if (str(i) in ui.buttons) != actionable:
             return false
+        if actionable and ui.buttons[str(i)] != ui._shift_hit_rect(i):
+            return false
+    return true
+
+func _capture_small_names(suffix: String, bottom: bool) -> bool:
+    if headless:
+        return true # no invented small-screen pixels during headless scenario
+    # Scroll to the edge at reference resolution, then render the same live
+    # UI at the exact small framebuffer dimensions. Device/CSS simulation,
+    # not a physical Safari claim and not image downsampling.
+    for size in [Vector2i(320,568),Vector2i(393,852)]:
+        if not await _scroll_edge(bottom) or not await _resize_capture(size.x,size.y,true):
+            return false
+        if not await _shot(suffix+"-%dx%d" % [size.x,size.y],func():
+            var rows := _visible_rows()
+            return _levels_state(1) and (20 in rows if bottom else 1 in rows)
+        ):
+            return false
+        if not await _resize_capture(WIDTH,HEIGHT,false):
+            return false
+    return true
+
+func _capture_novice_levels() -> bool:
+    if not await _scroll_edge(false) or not await _locked_level_input(2):
+        return false
+    if not await _capture_small_names("list-top",false):
+        return false
+    var seen := {}
+    var part := 1
+    for _i in range(10):
+        if not await _shot("all-shifts-scroll-%02d" % part,func(): return _levels_state(1)):
+            return false
+        for n in _visible_rows():
+            seen[n] = true
+        if absf(float(ui.shift_scroll)-ui._shift_scroll_max()) <= 0.1:
+            break
+        # Four real wheel ticks move about 680 logical px, overlapping
+        # neighboring 1004px list windows so a partly clipped title is never
+        # mistaken for fully reviewed coverage.
+        for _wheel_tick in range(4):
+            if not await _wheel(true):
+                return false
+        part += 1
+    if seen.size() != 20:
+        return _fail("Scrolled screenshots did not show all 20 exact titles in full: " + str(seen.keys()))
+    if not await _locked_level_input(20) or not await _capture_small_names("list-bottom",true):
+        return false
+    print("EXCHANGE_LEVELS_COVERAGE profile=novice full_titles=20/20 parts=%d exact_names=%s" % [part,str(LevelData.TITLES)])
+    return true
+
+func _drag_unlocked_row() -> bool:
+    if ui.mode != "levels":
+        return _fail("Drag must begin on real level list")
+    var previous: float = ui.shift_scroll
+    var current_level: int = ui.selected_level
+    var current_attempt: int = ui.attempt_id
+    var view: Rect2 = ui._shift_view()
+    var start := Vector2.ZERO
+    var found := false
+    # At the bottom, pull the list down from an unlocked card, enough to
+    # turn a tap into a drag while keeping all events inside the viewport.
+    for n in _visible_rows():
+        var p: Vector2 = ui._shift_hit_rect(n).get_center()
+        if n <= int(ui.progress_data.unlocked) and p.y < view.end.y-260:
+            start = p+ui.origin
+            found = true
+            break
+    if not found:
+        return _fail("No fully visible unlocked row to exercise drag-versus-tap")
+    var press := InputEventMouseButton.new()
+    press.button_index = MOUSE_BUTTON_LEFT
+    press.position = start
+    press.global_position = start
+    press.pressed = true
+    _send_level_mouse(press)
+    await _frame()
+    var p := start
+    for _i in range(6):
+        var motion := InputEventMouseMotion.new()
+        motion.relative = Vector2(0,40)
+        p += motion.relative
+        motion.position = p
+        motion.global_position = p
+        motion.button_mask = MOUSE_BUTTON_MASK_LEFT
+        _send_level_mouse(motion)
+        await _frame()
+    var release := InputEventMouseButton.new()
+    release.button_index = MOUSE_BUTTON_LEFT
+    release.position = p
+    release.global_position = p
+    release.pressed = false
+    _send_level_mouse(release)
+    await _frame()
+    if ui.mode != "levels" or ui.selected_level != current_level or ui.attempt_id != current_attempt or ui.shift_scroll >= previous-50.0:
+        return _fail("Drag over an unlocked named row did not scroll safely without starting a shift")
+    print("EXCHANGE_LEVELS_DRAG profile=%s from=%.1f to=%.1f no_start=true" % [profile_name,previous,ui.shift_scroll])
+    return true
+
+func _capture_veteran_levels() -> bool:
+    if not await _scroll_edge(true) or not await _locked_level_input(20):
+        return false
+    if not await _shot("all-shifts-bottom",func(): return _levels_state(19) and 19 in _visible_rows() and 20 in _visible_rows()):
+        return false
+    if not await _drag_unlocked_row() or not await _scroll_edge(false):
+        return false
+    if not await _shot("all-shifts-top",func(): return _levels_state(19) and 1 in _visible_rows()):
+        return false
+    if not await _scroll_edge(true) or "19" not in ui.buttons:
+        return _fail("Actual scrolling could not reach playable shift19")
     return true
 
 func _live() -> bool:

@@ -48,16 +48,27 @@ jobs:
               --resolution 720x1280 --fixed-fps 15 --disable-vsync \
               -s res://tests/capture_station_exchange.gd \
               2>&1 | tee build/station-exchanges/capture.log
-          grep -q '^EXCHANGE_CAPTURE_OK: 23 captures .*rendered=true$' build/station-exchanges/capture.log
+          grep -Eq '^EXCHANGE_CAPTURE_OK: [0-9]+ captures .*rendered=true$' build/station-exchanges/capture.log
           if grep -Eq 'EXCHANGE_CAPTURE_FAIL:|EXCHANGE_CAPTURE_HEADLESS:' build/station-exchanges/capture.log; then exit 1; fi
           count="$(grep -c '^EXCHANGE_SHOT ' build/station-exchanges/capture.log)"
-          test "$count" -eq 23
+          reported="$(awk '/^EXCHANGE_CAPTURE_OK:/ {print $2}' build/station-exchanges/capture.log)"
+          level_count="$(grep -c '^EXCHANGE_SHOT .*mode=levels ' build/station-exchanges/capture.log)"
+          test "$count" -eq "$reported"
+          test "$((count-level_count))" -eq 21
+          test "$level_count" -ge 8
           test "$(find build/station-exchanges -maxdepth 1 -name '*.png' -size +0c | wc -l)" -eq "$count"
           test "$(grep -c '^EXCHANGE_MUTATION_SAFE .*trains=0 ' build/station-exchanges/capture.log)" -eq 2
           test "$(grep -c '^EXCHANGE_CAPTURE_CONTINUED .*mistakes=0 ' build/station-exchanges/capture.log)" -eq 2
           test "$(grep -c '^EXCHANGE_LEVELS_LOCKED .*no_start=true$' build/station-exchanges/capture.log)" -eq 3
-          test -s build/station-exchanges/novice-all-shifts-names.png
-          test -s build/station-exchanges/campaign19-fixture18-all-shifts-names.png
+          grep -q '^EXCHANGE_LEVELS_COVERAGE profile=novice full_titles=20/20 ' build/station-exchanges/capture.log
+          grep -q '^EXCHANGE_LEVELS_DRAG profile=campaign19-fixture18 .*no_start=true$' build/station-exchanges/capture.log
+          test -s build/station-exchanges/novice-all-shifts-scroll-01.png
+          test -s build/station-exchanges/campaign19-fixture18-all-shifts-top.png
+          test -s build/station-exchanges/campaign19-fixture18-all-shifts-bottom.png
+          for size in 320x568 393x852; do
+            test -s "build/station-exchanges/novice-list-top-$size.png"
+            test -s "build/station-exchanges/novice-list-bottom-$size.png"
+          done
           grep -q '^EXCHANGE_LESSON_OK:' build/station-exchanges/capture.log
           for state in initial preview quiz wrong-free-retry completed; do
             test -s "build/station-exchanges/campaign19-fixture18-lesson-$state.png"
