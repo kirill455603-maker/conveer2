@@ -1,0 +1,65 @@
+name: Main 40 shifts product visual audit
+on:
+  push:
+    branches:
+      - audit/product-design-40-shifts
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  product-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: barichello/godot-ci:4.8
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify the exact current main runtime
+        run: |
+          test "$(git rev-parse HEAD^)" = 8a3c7ae55079142cdbd5bfadcfe68f7bb47e0743
+          git diff --exit-code HEAD^ HEAD -- scripts scenes project.godot export_presets.cfg fonts
+      - name: Install native screenshot dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends xvfb xauth libgl1 libgl1-mesa-dri ffmpeg libxcursor1 fontconfig
+      - name: Prepare isolated profile
+        shell: bash
+        run: |
+          echo "XDG_DATA_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=$(mktemp -d)" >> "$GITHUB_ENV"
+          mkdir -p build/main40-audit
+          touch build/.gdignore
+      - name: Import Godot
+        run: godot --headless --path . --editor --import --quit
+      - name: Capture actual game frames
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x1440x24 -nolisten tcp' \
+            timeout 720s godot --path . --rendering-method gl_compatibility \
+              --display-driver x11 --audio-driver Dummy \
+              --resolution 720x1280 --fixed-fps 15 --disable-vsync \
+              -s res://tests/capture_main40_audit.gd \
+              2>&1 | tee build/main40-audit/capture.log
+          grep -q '^MAIN40_CAPTURE_OK: .*rendered=true' build/main40-audit/capture.log
+          test "$(grep -c '^MAIN40_LATE_OK' build/main40-audit/capture.log)" -eq 4
+          grep -q '^MAIN40_NOVICE_WIN ' build/main40-audit/capture.log
+          test "$(grep -c '^MAIN40_FRAMEBUFFER ' build/main40-audit/capture.log)" -eq 2
+          count="$(grep -c '^MAIN40_SHOT ' build/main40-audit/capture.log)"
+          reported="$(awk '/^MAIN40_CAPTURE_OK:/ {print $2}' build/main40-audit/capture.log)"
+          test "$count" = "$reported"
+          test "$(find build/main40-audit -maxdepth 1 -name '*.png' -size +0c | wc -l)" = "$count"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conveer2-main40-product-audit
+          path: |
+            build/main40-audit/*.png
+            build/main40-audit/capture.log
+          if-no-files-found: error
+          retention-days: 7
