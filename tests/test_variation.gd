@@ -43,6 +43,8 @@ func _solve(game: Game, fps_between_actions: int) -> bool:
         if game.finished:
             break
         if tick % fps_between_actions == 0:
+            if game.signal_entry() != "" and game.green != game.oncoming.is_empty():
+                game.toggle_signal()
             var reserved := []
             for train in game.trains:
                 var stops: Array = game.destinations(train)
@@ -70,7 +72,7 @@ func run() -> void:
     var orders := {}
     var last: Array = Levels.build(2).order
     var game := Game.new()
-    for n in range(3,21):
+    for n in range(3,Levels.MAX_LEVELS+1):
         var cfg := Levels.build(n)
         expect(cfg.order != last, "new station positions each campaign shift %s" % n)
         expect(cfg == Levels.build(n), "replay restores whole campaign shift %s" % n)
@@ -79,7 +81,7 @@ func run() -> void:
         last = cfg.order
     expect(orders.size() >= 12, "campaign varies beyond a four-district cycle")
     for step in [20,29]:
-        for n in range(1,21):
+        for n in range(1,Levels.MAX_LEVELS+1):
             game.reset(n)
             expect(_solve(game,step), "campaign %s playable at %.2fs" % [n,step*0.02])
     _check_modes(game)

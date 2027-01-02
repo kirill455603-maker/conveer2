@@ -1,4 +1,4 @@
-extends "res://scripts/ink.gd"
+extends "res://scripts/city.gd"
 const RailGame = preload("res://scripts/rail_game.gd")
 const LevelData = preload("res://scripts/levels.gd")
 const SaveGame = preload("res://scripts/save_game.gd")
@@ -28,6 +28,8 @@ var lesson_step := 0
 var lesson_time := 0.0
 var lesson_wrong := false
 var depot_page := 0
+var level_page := 0
+const DISTRICT_COLORS := [RED,BLUE,GREEN,YELLOW,PURPLE,ORANGE,TEAL,PINK]
 var selected_level: int = progress_data.unlocked
 var game := RailGame.new(selected_level)
 var board := Board.new(game)
@@ -87,6 +89,8 @@ func _layout() -> void:
 func _show_screen(screen: String) -> void:
     if screen in ["paused", "result"]:
         _save_endless_record()
+    if screen == "levels":
+        level_page = floori((selected_level-1) / 20.0)
     mode = screen
     screen_age = 0.0
     buttons.clear()
@@ -113,7 +117,7 @@ func _start_level(number: int, retry := false) -> void:
     result_delay = 0.0
     life_glow = 0.0
     ad_notice = ""
-    if not retry and selected_level > 1 and selected_level % 2 == 1 and not stats.played(selected_level):
+    if not retry and selected_level > 1 and (selected_level % 2 == 1 or game.config.signals) and not stats.played(selected_level):
         _show_screen("brief")
     else:
         _depart()
@@ -170,6 +174,8 @@ func _process(delta: float) -> void:
         if lesson_time >= 0.8:
             lesson_step = 2
         queue_redraw()
+    if mode == "levels" or (mode == "brief" and game.config.signals):
+        queue_redraw()
     if mode == "result" and screen_age < 2.5:
         queue_redraw()
     if depot.busy:
@@ -177,8 +183,10 @@ func _process(delta: float) -> void:
     if mode == "challenges" and int(screen_age) != int(screen_age-delta) and ChallengeProgress.today() != lobby_day:
         queue_redraw() # A lobby left open at midnight never earns a mark.
     if mode == "menu":
-        atlas.time = clock
+        atlas.time = screen_age
         atlas.queue_redraw()
+        if screen_age < 0.8:
+            queue_redraw()
     elif mode == "playing":
         if game.finished:
             result_delay -= delta
@@ -204,6 +212,9 @@ func _process(delta: float) -> void:
                 elif game.mistakes < game.lives:
                     audio.cue("buzz")
         board.update_board(delta)
+        if game.elapsed-atlas.time > 0.06 or atlas.time > game.elapsed:
+            atlas.time = game.elapsed
+            atlas.queue_redraw()
         queue_redraw()
 
 func _guide_first_switch() -> void:
@@ -260,11 +271,15 @@ func _input(event: InputEvent) -> void:
                 _act("lesson_correct" if correct else "lesson_wrong")
         elif event.keycode == KEY_ENTER and mode in ["menu", "paused", "result", "brief"]:
             _act("primary")
+        elif mode == "levels" and event.keycode in [KEY_LEFT,KEY_RIGHT]:
+            _act("page_first" if event.keycode == KEY_LEFT else "page_second")
         elif mode == "playing":
             if event.keycode >= KEY_1 and event.keycode <= KEY_7:
                 var index := int(event.keycode - KEY_1)
                 if index < game.switch_ids().size():
                     _act(game.switch_ids()[index])
+            elif event.keycode == KEY_S:
+                _act("signal")
             elif event.keycode == KEY_F:
                 _act("stamp_" + str(game.pending_mail()))
             elif event.keycode == KEY_SPACE:
@@ -380,6 +395,11 @@ func _execute(action: String) -> void:
         board.guide = ""
         audio.cue("switch")
         return
+    if action == "signal":
+        if mode == "playing" and game.toggle_signal():
+            audio.cue("switch")
+            queue_redraw()
+        return
     if action.begins_with("stamp_"):
         if mode == "playing" and game.stamp_mail(action.trim_prefix("stamp_").to_int()):
             audio.cue("bell")
@@ -394,6 +414,13 @@ func _execute(action: String) -> void:
         return
     audio.cue("click")
     match action:
+        "page_first", "page_second":
+            if mode == "levels":
+                level_page = 0 if action == "page_first" else 1
+                screen_age = 0
+                buttons.clear()
+                hover = ""
+                queue_redraw()
         "depot":
             _show_screen("depot")
         "fleet":
@@ -528,7 +555,10 @@ func _button(key: String, y: float, title: String, symbol: String, primary: bool
     var rect := Rect2(102,y-54,516,108)
     buttons[key] = rect
     var color := PAPER if primary else INK
-    if primary:
+    if primary and mode == "menu":
+        box(Rect2(rect.position+Vector2(0,8),rect.size),Color("#ae312c"),54)
+        box(rect,VERMILION.lightened(0.10) if hover == key else VERMILION,54)
+    elif primary:
         box(rect, INK.lightened(0.12) if hover == key else INK, 54)
     elif hover == key:
         box(rect, Color(INK,0.06), 54)
@@ -551,23 +581,33 @@ func _menu() -> void:
     icon("train",Vector2(81,79))
     label("Депо",Vector2(154,78),31,INK,800)
     _utility()
-    var title := "Не тот поезд"
-    var w := face(800).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,94).x
-    label(title, Vector2(345,205),94,INK,800)
-    label("!", Vector2(359+w/2,205),94,RED,800)
+    masthead()
+    var slide := 28.0*pow(1.0-minf(1.0,screen_age*2.2),3)
+    draw_set_transform(origin+Vector2(0,slide))
     if int(progress_data.completed) >= LevelData.MAX_LEVELS:
         var daily_done := challenge_book.daily_best(ChallengeProgress.today()) > 0
-        label("Кампания пройдена   ·   %d / 60 ★" % _stars(),Vector2(360,923),32,INK,700,638)
+        label("Кампания пройдена   ·   %d / %d ★" % [_stars(),LevelData.MAX_LEVELS*3],Vector2(360,923),32,INK,700,638)
         _button("primary",1044,"Без конца" if daily_done else "Сыграть смену дня","play",true)
     else:
-        label("Смена %02d   ·   %s" % [selected_level, LevelData.TITLES[selected_level-1]], Vector2(360,923), 32, INK, 700, 638)
+        var district := floori((selected_level-1) / 5.0)
+        var tint: Color = DISTRICT_COLORS[district]
+        var shift := "Смена %02d" % selected_level
+        var title := LevelData.TITLES[selected_level-1]
+        var w := minf(413,face(800).get_string_size(title,HORIZONTAL_ALIGNMENT_LEFT,-1,34).x)
+        var x := 360.0-(w+190)*0.5
+        box(Rect2(x,887,166,60),tint.lerp(PAPER,0.82),30)
+        label(shift,Vector2(x+83,916),29,tint.darkened(0.38),800)
+        label(title,Vector2(x+190,915),34,INK,800,413,HORIZONTAL_ALIGNMENT_LEFT)
         _button("primary",1044,"Начать смену","play",true)
     _split_button("levels",Rect2(56,1120,287,100),"Все смены","grid")
     _split_button("challenges",Rect2(377,1120,287,100),"Дежурства","clock")
+    for key in ["primary","levels","challenges"]:
+        buttons[key].position.y += slide
 
 func _split_button(key: String, rect: Rect2, title: String, symbol: String) -> void:
     buttons[key] = rect
-    box(rect,FAINT if hover == key else PAPER,48,FAINT,3)
+    box(Rect2(rect.position+Vector2(0,5),rect.size),FAINT,48)
+    box(rect,FAINT if hover == key else Color.WHITE,48,FAINT,3)
     var center := rect.get_center()
     icon(symbol,Vector2(rect.position.x+54,center.y))
     label(title,center+Vector2(22,0),30,INK,800,rect.size.x - 100)
@@ -624,32 +664,54 @@ func _levels() -> void:
     _round_button("back",Vector2(76,80),"back")
     label("Все смены",Vector2(151,78),49,INK,800,330,HORIZONTAL_ALIGNMENT_LEFT)
     var stars := _stars()
-    shape("star",Vector2(538,80),23,YELLOW)
-    label("%d / 60" % stars,Vector2(620,78),29)
+    shape("star",Vector2(510,80),24,YELLOW)
+    label("%d / %d" % [stars,LevelData.MAX_LEVELS*3],Vector2(612,78),29)
+    box(Rect2(41,159,638,88),FAINT.lerp(PAPER,0.35),44)
+    for i in range(2):
+        var rect := Rect2(45+315*i,163,315,80)
+        var key := "page_first" if i == 0 else "page_second"
+        buttons[key] = rect
+        if i == level_page or key == hover:
+            box(rect,INK if i == level_page else FAINT,40)
+        label("Смены 1–20" if i == 0 else "Смены 21–40",rect.get_center(),29,PAPER if i == level_page else INK,800)
     for row in range(4):
-        var y := 205 + row * 244
-        var tint: Color = [RED,BLUE,GREEN,YELLOW][row]
+        var district := row+level_page*4
+        var y := 303 + row * 218
+        var tint: Color = DISTRICT_COLORS[district]
         disk(Vector2(60,y),11,tint)
-        label(LevelData.DISTRICTS[row],Vector2(88,y),32,INK,800,300,HORIZONTAL_ALIGNMENT_LEFT)
-        draw_line(Vector2(98,y+102),Vector2(622,y+102),tint,10,true)
+        label(LevelData.DISTRICTS[district],Vector2(88,y),32,INK,800,300,HORIZONTAL_ALIGNMENT_LEFT)
+        var total := 0
         for col in range(5):
-            var n := 1 + row*5 + col
-            var p := Vector2(98+col*131,y+102)
+            total += int(_best(1+district*5+col).get("stars",0))
+        shape("star",Vector2(547,y),16,YELLOW if total else FAINT)
+        label("%d / 15" % total,Vector2(667,y),25,MUTED,700,100,HORIZONTAL_ALIGNMENT_RIGHT)
+        var end := clampf((screen_age-row*0.07)*2.8,0,1)
+        draw_line(Vector2(98,y+87),Vector2(622,y+87),FAINT,10,true)
+        draw_line(Vector2(98,y+87),Vector2(98+524*end,y+87),tint,10,true)
+        for col in range(5):
+            var n := 1 + district*5 + col
+            var p := Vector2(98+col*131,y+87)
             var key := str(n)
             var unlocked: bool = n <= progress_data.unlocked
             var active := selected_level == n or hover == key
-            disk(p,47, INK if active else PAPER)
-            ring(p,47,INK if unlocked else FAINT,5)
+            if selected_level == n:
+                ring(p,55+2*sin(clock*4),tint,5)
+            disk(p,46,INK if active else PAPER)
+            ring(p,46,INK if unlocked else FAINT,5)
             if unlocked:
-                buttons[key] = Rect2(p - Vector2(59,59),Vector2(118,140))
+                buttons[key] = Rect2(p - Vector2(59,56),Vector2(118,138))
                 label("%02d" % n,p,33,PAPER if active else INK,800)
                 for i in range(3):
-                    shape("star",p+Vector2((i-1)*29,74),12,YELLOW if i < int(_best(n).get("stars",0)) else FAINT)
+                    shape("star",p+Vector2((i-1)*29,72),12,YELLOW if i < int(_best(n).get("stars",0)) else FAINT)
             else:
-                icon("lock",p, MUTED)
+                icon("lock",p,MUTED)
     var n := hover.to_int() if hover.is_valid_int() else selected_level
+    if floori((n-1) / 20.0) != level_page:
+        n = 1 + level_page*20
     var best := int(_best(n).get("score",0))
     var caption := "%s   ·   Рекорд %d" % [LevelData.TITLES[n-1],best] if best else "Нажми на номер, чтобы начать смену"
+    if n > progress_data.unlocked:
+        caption = "Пройди смену %d, чтобы открыть следующий район" % (n-1)
     label(caption, Vector2(360,1195),26,MUTED,700,630)
 
 func _hud() -> void:
@@ -683,7 +745,7 @@ func _hud() -> void:
     else:
         var step := (632.0 + spread * 2) / game.wave.size()
         for i in range(game.wave.size()):
-            box(Rect2(44-spread+i*step,222,step-4,9), INK if i < game.processed else FAINT, 4)
+            box(Rect2(44-spread+i*step,222,step-4,10), GREEN if i < game.processed else (BLUE if i < game.next_spawn else FAINT), 4)
     _sync_board_buttons()
     var mail := game.pending_mail()
     var hint: String = game.config.intro
@@ -695,6 +757,10 @@ func _hud() -> void:
         hint = "Ещё одна жизнь! Проверь стрелки."
     elif game.hold_timer > 0:
         hint = "Время остановлено. Переводи стрелки!"
+    elif game.signal_entry() != "":
+        hint = _signal_hint()
+    elif game.notice_until > game.elapsed:
+        hint = game.signal_notice
     elif game.swapped and game.next_spawn == LevelData.SWAP_AFTER:
         hint = "Пути изменились! Проверь станции."
     elif board.expansion_hint() != "":
@@ -703,7 +769,7 @@ func _hud() -> void:
         hint = "Нажми на конверт за +150 очков!" if DisplayServer.is_touchscreen_available() else "Конверт или F  ·  +150 очков"
     elif game.charge_until > game.elapsed:
         hint = "За серию получено стоп-время!"
-    elif game.config.direct and not game.is_endless() and game.processed == 0:
+    elif game.config.direct and not game.config.signals and not game.is_endless() and game.processed == 0:
         hint = "Боковые пути идут сразу к стрелкам 2 и 3."
     elif play_mode == "campaign" and selected_level in [3,5] and game.processed == 0:
         hint = "Из входа с кольцом скоро выйдет поезд."
@@ -724,9 +790,16 @@ func _hud() -> void:
             hint = "Верный маршрут!"
     draw_set_transform(origin + Vector2(0, headroom))
     var wide := spread >= 350
-    label(hint,Vector2(360,1134 if wide else 1051),29,INK,700,650)
+    var hint_pos := Vector2(360,1134 if wide else 1051)
+    var hint_color := INK
+    if game.signal_entry() != "":
+        hint_color = RED.darkened(0.23) if game.green and not game.oncoming.is_empty() else INK
+    label(hint,hint_pos,29,hint_color,800,650)
     if wide and not DisplayServer.is_touchscreen_available():
-        label("1–%d  —  стрелки      Пробел  —  стоп-время" % game.switch_ids().size(), Vector2(360,1195), 24, MUTED)
+        var keys := "1–%d  —  стрелки      Пробел  —  стоп-время" % game.switch_ids().size()
+        if game.config.signals:
+            keys = "1–3  Стрелки     S  Светофор     Пробел  Стоп-время"
+        label(keys,Vector2(360,1195),24,MUTED)
     draw_set_transform(origin + Vector2(-spread,headroom))
     _queue()
     draw_set_transform(origin + Vector2(spread,headroom))
@@ -742,12 +815,28 @@ func _hud() -> void:
         draw_arc(Vector2(410,1164),27,-PI/2,-PI/2 + TAU*game.hold_timer/RailGame.HOLD_TIME,64,PAPER,4,true)
     label("Стоп  %.1f с" % game.hold_timer if frozen else "Стоп-время  ×%d" % game.holds,Vector2(546,1163),28,color,800,212)
 
+func _signal_hint() -> String:
+    if not game.oncoming.is_empty():
+        if game.green:
+            return "Встречный! Включи красный до старта!"
+        return "Держи красный  ·  Встречных на пути: %d" % game.oncoming.size()
+    if game.green:
+        return "Зелёный! Проверь стрелки."
+    var action := "Нажми на светофор" if DisplayServer.is_touchscreen_available() else "Светофор или S"
+    if game.config.bonus and game.signal_time_left() >= RailGame.SIGNAL_WINDOW-1.0:
+        return "%s  ·  Зелёный за +100" % action
+    return "%s  ·  Дай зелёный!" % action
+
 func _sync_board_buttons() -> void:
     # Click geometry follows the eased camera every frame, including a tap
     # between game updates. Fixed junctions and locked paths have no hotspot.
     for key in buttons.keys():
         if str(key).begins_with("J") or str(key).begins_with("stamp_"):
             buttons.erase(key)
+    buttons.erase("signal")
+    var entry := game.signal_entry()
+    if entry != "":
+        buttons.signal = board.hit_rect(board.light_position(entry),58)
     for id in board.visible_switch_ids():
         if board.guide == "" or board.guide == id:
             buttons[id] = board.hit_rect(board.positions[id])
@@ -761,7 +850,11 @@ func _queue() -> void:
         label("Новые поезда скоро" if game.is_endless() else "Все в пути",Vector2(174,1164),28,MUTED,700,315)
         return
     var side: String = LevelData.ENTRY_NAMES[game.wave[game.next_spawn].entry]
-    label("%s   ·   %.1f с" % [side,game.next_arrival_in()],Vector2(49,1130),26,INK if game.warning_entry() != "" else MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
+    var eta := game.next_arrival_in()
+    var caption := "%s   ·   %.1f с" % [side,eta]
+    if game.signal_entry() != "" and eta <= 0:
+        caption = "Путь занят" if not game.oncoming.is_empty() else "Старт за %.1f с" % game.signal_time_left()
+    label(caption,Vector2(49,1130),26,INK if game.warning_entry() != "" else MUTED,700,278,HORIZONTAL_ALIGNMENT_LEFT)
     for i in range(mini(3, game.preview_count())):
         var train: Dictionary = game.wave[game.next_spawn+i]
         var p := Vector2(73+85*i,1196)
@@ -923,18 +1016,23 @@ func _summary() -> void:
 func _brief() -> void:
     _round_button("back",Vector2(76,80),"back")
     label("Смена %02d   /   %s" % [selected_level,game.config.district],Vector2(360,80),29,MUTED)
-    label("Новое правило",Vector2(360,229),29,BLUE.darkened(0.15),800)
+    label("Сочетание правил" if selected_level >= 35 or selected_level % 2 == 0 else "Новое правило",Vector2(360,229),29,BLUE.darkened(0.15),800)
     label(game.config.title,Vector2(360,312),60,INK,800,651)
     var center := Vector2(360,566)
     box(Rect2(68,418,584,296),WATER.lerp(PAPER,0.52),50)
-    if selected_level in [7,9]:
+    if game.config.signals:
+        _signal_diagram(center)
+    elif selected_level in [7,9]:
         _practice_lesson(center)
     else:
         _diagram(center)
     var lines: PackedStringArray = game.config.lesson.split("\n")
     for i in range(lines.size()):
         label(lines[i],Vector2(360,814+i*54),32,INK,700,650)
-    if selected_level == 3:
+    if game.config.signals:
+        var start := "зелёный" if game.config.auto else "красный"
+        label("Начальный сигнал — " + start,Vector2(360,965),27,GREEN.darkened(0.3) if game.config.auto else RED.darkened(0.2),800)
+    elif selected_level == 3:
         label("Станции сменили места. Смотри на фигуры.",Vector2(360,941),26,MUTED,700,650)
     elif selected_level == 5:
         label("Следи за кольцом у входа на линию.",Vector2(360,941),26,MUTED,700,650)
@@ -944,6 +1042,44 @@ func _brief() -> void:
         _button("lesson_switch",1070,"Перевести стрелку","play",true)
     elif selected_level == 9 and lesson_step == 0:
         _button("lesson_tunnel",1070,"В тоннель","play",true)
+
+func _signal_diagram(p: Vector2) -> void:
+    var t := fposmod(screen_age,4.5)
+    if game.config.flip and not game.config.auto:
+        var q := p+Vector2(0,24)
+        for side in [-1,1]:
+            stroke([q,q+Vector2(side*154,-113)],INK,14)
+        stroke([q,q+Vector2(0,100)],INK,14)
+        var angle := lerpf(-PI*0.75,-PI*0.25,smoothstep(1.0,1.3,t)-smoothstep(3.25,3.55,t))
+        disk(q,52,INK)
+        disk(q,44,PAPER)
+        ring(q,39,ORANGE,6)
+        arrow(q,Vector2.from_angle(angle),22,INK,8)
+        var f := fposmod(t,2.25)
+        var pos := q+Vector2(0,85*(1-f)) if f<1 else q+Vector2(-154 if t<2.25 else 154,-113)*minf(f-1,1.0)
+        draw_set_transform(origin+pos,-PI/2 if f<1 else (-2.51 if t<2.25 else -0.63))
+        carriage(BLUE,"local","classic")
+        draw_set_transform(origin)
+        return
+    var y := p.y+35
+    var clear := 0.9 if selected_level <= 22 else 2.55
+    var green: bool = t >= clear or (game.config.auto and t<0.45)
+    stroke([Vector2(130,y),Vector2(590,y)],INK,14)
+    stroke([Vector2(225,y),Vector2(225,p.y-32)],INK,8)
+    traffic_light(Vector2(225,p.y-59),green,fposmod(t*2,1))
+    if selected_level > 22:
+        var convoy: bool = game.config.convoy
+        for i in range(2 if convoy else 1):
+            var f := (t-i*0.64)/(1.85 if convoy else 2.5)
+            if f >= 0 and f <= 1.0:
+                draw_set_transform(origin+Vector2(590-f*366,y),PI)
+                counter_car()
+                draw_set_transform(origin)
+    draw_set_transform(origin+Vector2(136+445*smoothstep(clear,clear+1.75,t),y))
+    carriage(BLUE,"local","classic")
+    draw_set_transform(origin)
+    if game.config.bonus and t >= clear:
+        label("+100",p+Vector2(85,-55),38,GREEN.darkened(0.25),800)
 
 func _practice_lesson(p: Vector2) -> void:
     if selected_level == 7:
@@ -1123,7 +1259,7 @@ func _fleet() -> void:
     label("Коллекция поездов",Vector2(388,80),44,INK,800,475)
     label(_reward_caption(stars),Vector2(360,200),34,INK,800,623)
     shape("star",Vector2(245,268),18,YELLOW)
-    label("%d из 60 звёзд" % stars,Vector2(392,268),28,MUTED,700,284)
+    label("%d из %d звёзд" % [stars, LevelData.MAX_LEVELS*3],Vector2(392,268),28,MUTED,700,284)
     var keys := Depot.FREE.keys()
     for i in range(3):
         var key: String = keys[depot_page * 3 + i]

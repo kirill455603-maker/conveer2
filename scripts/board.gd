@@ -10,6 +10,8 @@ var positions := {}
 var paths := {}
 var spread := 0.0
 var clock := 0.0
+var signal_age := 0.0
+var last_aspect := ""
 var guide := ""
 var skin := "classic"
 ## The map has its own camera. HUD, menus and simulation stay at scale 1.
@@ -54,6 +56,7 @@ func _remap() -> void:
     effects.clear()
 
 func reset() -> void:
+    last_aspect = ""
     camera_target = 1.0
     scale = Vector2.ONE
     reveal_age = 10.0
@@ -216,13 +219,19 @@ func arrival_label_position(station: String, age: float) -> Vector2:
         if game.positions[station].y < 350:
             return p + Vector2(88,-3-age*8)
         return p + Vector2(22 if game.positions[station].x > 560 else 12,-45-age*4)
-    return p - Vector2(0,59+age*30)
+    if p.y < 341:
+        return p + Vector2(76 if p.x <= 360 else -76,-42-age*14)
+    return p - Vector2(0,62+age*24)
 
 func _arrival(station: String, points: int) -> void:
     effects.append({"station": station, "points": points, "age": 0.0})
 
 func update_board(dt: float) -> void:
     clock += dt
+    if game.config.signals:
+        var aspect := game.signal_entry() + str(game.green)
+        signal_age = signal_age + dt if last_aspect == aspect else 0.0
+        last_aspect = aspect
     swap_age += dt
     reveal_age += dt
     mechanic_age += dt
@@ -253,12 +262,14 @@ func _draw() -> void:
     if game.hold_timer > 0:
         _time_field()
     # Each terminal retains its identity when the points change.
-    for run in visible_track_runs():
+    var runs := visible_track_runs()
+    for run in runs:
+        draw_polyline(run.points, Color(PAPER,0.88),run.width+9,true)
+    for run in runs:
         var source: String = run.source
         var path = paths[run.segments[0]]
         draw_polyline(run.points, run.color, run.width, true)
         if run.entry:
-            _entrance(source)
             continue
         if run.gap and not game.is_endless():
             draw_line(path.at(45), path.at(67), PAPER, 18, true)
@@ -272,6 +283,12 @@ func _draw() -> void:
                 var spark: Vector2 = path.at(44+(path.length-86)*t)
                 disk(spark,14,Color(PAPER,0.28))
                 glint(spark,12,PAPER)
+    # Counter traffic emerges from behind the switch and exits underneath
+    # the waiting train's marker. Its destination stays readable throughout.
+    if game.config.signals:
+        _signals()
+    for entry in visible_entry_ids():
+        _entrance(entry)
     if game.config.linked:
         var a: Vector2 = positions.J2
         var b: Vector2 = positions.J3
@@ -315,6 +332,7 @@ func _draw() -> void:
             var u := clampf((swap_age-p.x*0.00025)/0.55,0,1)
             p.y += 38*(1-u)*cos(u*PI*2)
             ring(p,41+u*39,Color(TINT[station],1-u),4)
+        shape(SYMBOL[station],p+Vector2(0,6),36*scale_factor,Color(INK,0.14))
         shape(SYMBOL[station], p, 33*scale_factor, Color.WHITE, INK, 7)
         shape(SYMBOL[station], p, 19*scale_factor, TINT[station])
     # A vertex without a routing choice is ordinary rail, with no dot or
@@ -331,7 +349,11 @@ func _draw() -> void:
         disk(p + Vector2(0,5), 46, Color(INK, 0.12))
         disk(p, 43, INK)
         disk(p, 36, Color.WHITE)
-        arrow(p, Vector2.from_angle(angles[id]), 19, INK, 7)
+        if game.config.flip and id != "J1":
+            draw_arc(p,33,-PI*0.85,PI*0.1,32,ORANGE,6,true)
+            draw_arc(p,33,PI*0.15,PI*1.1,32,ORANGE,6,true)
+        var bounce := 1.0 + 0.18*sin(PI*minf(1.0,ripples[id]*2.0))
+        arrow(p, Vector2.from_angle(angles[id]), 19*bounce, INK, 7)
         label(str(i+1), switch_label_position(id), 25, MUTED, 800)
     if reveal_age < 1.3:
         var t := clampf(reveal_age/1.3,0.0,1.0)
@@ -395,6 +417,8 @@ func _entrance(entry: String) -> void:
     ring(start,39,INK,5)
     draw_arc(start,45,-PI/2,-PI/2+TAU*progress,64,color,7,true)
     destination_marks(stops,start,22)
+    if not game.oncoming.is_empty() or (game.signal_entry() == entry and not game.green):
+        return
     var room := path.length-122.0
     for i in range(2):
         var distance := 62.0 + room * (i+phase)*0.5
@@ -402,6 +426,40 @@ func _entrance(entry: String) -> void:
         var dir := Vector2.from_angle(path.angle(distance))
         var side := dir.orthogonal()*7
         stroke([p+side,p+dir*9,p-side],PAPER,4)
+
+func light_position(entry: String) -> Vector2:
+    return positions[entry] + Vector2(-107 if entry == "EAST" else 107,-9)
+
+func _signals() -> void:
+    var entry := game.signal_entry()
+    if entry != "":
+        var p := light_position(entry)
+        var color := GREEN if game.green else RED
+        var a: Vector2 = positions[entry]
+        var side := signf(p.x-a.x)
+        stroke([a+Vector2(side*48,0),p+Vector2(-side*25,9)],INK,6)
+        if signal_age < 0.45:
+            ring(p,47+signal_age*68,Color(color,0.7-signal_age*1.5),5)
+        traffic_light(p,game.green,fposmod(game.elapsed*1.8,1.0))
+        if not game.green and game.signal_time_left() < RailGame.SIGNAL_WINDOW:
+            var t := game.signal_time_left() / RailGame.SIGNAL_WINDOW
+            box(Rect2(p+Vector2(-39,58),Vector2(78,10)),FAINT,5)
+            box(Rect2(p+Vector2(-39,58),Vector2(78*t,10)),RED,5)
+    for other in game.oncoming:
+        var path: RailGame.Route = paths[other.entry]
+        if other.progress > 1.0:
+            continue
+        var distance: float = path.length*other.progress
+        var point := path.at(distance)
+        var heading := path.angle(distance)+PI
+        for i in range(3):
+            var d := distance + 42 + i*14
+            if d < path.length-45:
+                disk(path.at(d),7-i,Color(YELLOW,0.75-0.2*i))
+        draw_set_transform(point,heading)
+        counter_car()
+        disk(Vector2(30,0),5+2*sin(game.elapsed*15),Color.WHITE)
+        draw_set_transform(Vector2.ZERO)
 
 func _train(train: Dictionary) -> void:
     var path: RailGame.Route = paths[game.edge(train)]
@@ -423,6 +481,9 @@ func _train(train: Dictionary) -> void:
     var badge := p - Vector2.from_angle(angle) * 8
     draw_set_transform(Vector2.ZERO)
     destination_marks(stops,badge,11)
+    if train.get("fast_signal",false):
+        disk(p+Vector2(-23,20),12,INK)
+        glint(p+Vector2(-23,20),9,YELLOW)
     if train.stamped:
         disk(p+Vector2(25,20),13,YELLOW)
         shape("star",p+Vector2(25,20),9,INK)

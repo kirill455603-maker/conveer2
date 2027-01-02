@@ -133,10 +133,11 @@ func icon(kind: String, p: Vector2, c: Color = INK) -> void:
             draw_arc(p + Vector2(0,-3), 9, PI, TAU, 20, c, 4, true)
             box(Rect2(p + Vector2(-14,-4),Vector2(28,21)),c,5)
         "train":
+            var window := INK if c == PAPER else PAPER
             box(Rect2(p + Vector2(-20,-23),Vector2(40,40)), c, 10)
-            box(Rect2(p + Vector2(-14,-14),Vector2(28,15)), PAPER, 4)
+            box(Rect2(p + Vector2(-14,-14),Vector2(28,15)), window, 4)
             for x in [-10,10]:
-                disk(p + Vector2(x,9), 3, PAPER)
+                disk(p + Vector2(x,9), 3, window)
                 stroke([p + Vector2(x,15),p + Vector2(x*1.6,23)], c, 5)
             stroke([p + Vector2(-13,21),p + Vector2(13,21)],c,3)
 
@@ -226,3 +227,22 @@ func heart(p: Vector2, r: float, color: Color) -> void:
         disk(p+Vector2(side*0.43,-0.26)*r,0.57*r,color)
     draw_colored_polygon([p+Vector2(-0.88,0.07)*r,p+Vector2(0,-0.38)*r,
         p+Vector2(0.88,0.07)*r,p+Vector2(0,0.99)*r],color)
+
+# The stop bar and arrow distinguish the two aspects independently of hue.
+func traffic_light(p: Vector2, green: bool, phase: float) -> void:
+    var active := GREEN if green else RED
+    var lamp := p + Vector2(0,22 if green else -22)
+    disk(lamp,34+8*phase,Color(active,0.32*(1-phase)))
+    box(Rect2(p-Vector2(32,53),Vector2(64,106)),INK,30,PAPER,4)
+    for sign in [-1,1]:
+        var center := p + Vector2(0,22*sign)
+        disk(center,19,active if center == lamp else Color("#475365"))
+    if green:
+        arrow(lamp,Vector2.UP,10,Color.WHITE,4)
+    else:
+        stroke([lamp-Vector2(10,0),lamp+Vector2(10,0)],Color.WHITE,5)
+
+func counter_car() -> void:
+    carriage(YELLOW,"local","classic")
+    for x in [-17,-4]:
+        stroke([Vector2(x-3,-9),Vector2(x+5,0),Vector2(x-3,9)],INK,5)

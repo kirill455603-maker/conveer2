@@ -24,7 +24,9 @@ static func read_progress(path: String = SAVE_PATH) -> Dictionary:
         record.score = maxi(0, int(record.get("score", 0)))
         record.stars = clampi(int(record.get("stars", 0)), 0, 3)
     data["unlocked"] = clampi(int(data.get("unlocked", 1)), 1, MAX_LEVELS)
-    data["completed"] = maxi(int(data.get("completed", 0)), 0)
+    data["completed"] = clampi(int(data.get("completed", 0)), 0, MAX_LEVELS)
+    # The old finale capped unlocked at 20 even after a win.
+    data.unlocked = maxi(data.unlocked, mini(MAX_LEVELS, data.completed + 1))
     return data
 
 static func record_result(data: Dictionary, level_number: int, score: int, stars: int, path: String = SAVE_PATH) -> Dictionary:

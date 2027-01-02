@@ -131,7 +131,16 @@ func run() -> void:
     dispatch(ui)
     expect(ui.mode == "result" and ui.game.won, "campaign finale is still playable and awards progress")
     ui._act("primary")
-    expect(ui.mode == "challenges" and ui.progress_data.completed == 20, "after the finale offer fresh routes, not only the level list")
+    expect(ui.mode == "brief" and ui.selected_level == 21 and ui.progress_data.unlocked == 21, "old finale advances to signal training")
+    ui._act("back")
+    ui.progress_data.unlocked = 40
+    ui._act("levels")
+    ui._act("40")
+    ui._act("primary")
+    dispatch(ui)
+    expect(ui.mode == "result" and ui.game.won, "last dispatch combines signals and linked points")
+    ui._act("primary")
+    expect(ui.mode == "challenges" and ui.progress_data.completed == 40, "after the finale offer fresh routes, not only the level list")
     ui._act("back")
     ui._act("primary")
     expect(ui.play_mode == "endless", "completed campaign and today's daily make a fresh endless run the one-tap offer")
@@ -150,6 +159,8 @@ func dispatch(ui, delivered_goal := -1, miss_first := false) -> void:
         if ui.mode != "playing" or (delivered_goal >= 0 and g.delivered >= delivered_goal):
             break
         if not g.finished and step % 5 == 0:
+            if g.signal_entry() != "" and g.green != g.oncoming.is_empty():
+                ui._act("signal")
             var reserved: Array = []
             for t in g.trains:
                 var fork: String = t.to

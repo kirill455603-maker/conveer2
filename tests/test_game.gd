@@ -79,6 +79,7 @@ func _run_tests() -> void:
         check(game.wave == schedule and game.score == 0 and game.trains.is_empty(), "Repeatable shift %d" % n)
     _test_entrances()
     _test_mechanics()
+    _test_signals()
     _test_depot()
     _test_ui()
     _test_monetization()
@@ -105,6 +106,8 @@ func _dispatch(game: RailGame, mail := false) -> void:
         if game.finished:
             break
         if frame % 20 == 0:
+            if game.signal_entry() != "" and game.green != game.oncoming.is_empty():
+                game.toggle_signal()
             var reserved := []
             for train in game.trains:
                 var id: String = train.to
@@ -207,6 +210,69 @@ func _test_mechanics() -> void:
     game.reset(19)
     check(not game.swapped and game.positions.RED == position, "Restart restores original stations")
 
+func _advance_for(game: RailGame, seconds: float) -> void:
+    for i in range(roundi(seconds*50)):
+        game.advance(0.02)
+
+func _test_signals() -> void:
+    var game := RailGame.new(21)
+    check(not game.toggle_signal(), "No signal control outside the departure window")
+    _advance_for(game,2.0)
+    check(game.next_spawn == 0 and game.signal_entry() != "" and not game.green, "Red holds only the announced departure")
+    var before := game.signal_time_left()
+    game.use_hold()
+    _advance_for(game,1.0)
+    check(game.signal_time_left() == before and game.toggle_signal(), "Stop-time freezes the signal deadline and accepts taps")
+    _advance_for(game,1.5)
+    check(game.next_spawn == 1 and game.trains.size() == 1, "One green releases exactly one train")
+    game.reset(21)
+    game.wave.resize(1)
+    game.lives = 1
+    _advance_for(game,5.0)
+    check(game.finished and game.mistakes == 1 and game.can_revive(), "Expired departure costs one life")
+    check(game.revive() and game.processed == 0 and game.next_spawn == 0, "Reissue the final missed departure")
+    _dispatch(game)
+    check(game.won and game.stars() == 2, "Recovery does not erase a missed departure")
+    game.reset(25)
+    _advance_for(game,1)
+    check(game.green and game.oncoming.size() == 1, "Automatic green requires intervention on an occupied rail")
+    _advance_for(game,2)
+    check(game.finished and not game.won and game.failure_reason.contains("встречный") and not game.can_revive(), "A head-on collision ends the attempt")
+    game.reset(29)
+    _advance_for(game,1.6)
+    check(game.oncoming.size() == 2 and game.oncoming[0].progress < game.oncoming[1].progress, "Two descending trains share one measured entrance")
+    _advance_for(game,1.2)
+    check(game.oncoming.size() == 1 and game.next_spawn == 0, "First exit does not clear a convoy")
+    game.toggle_signal()
+    _advance_for(game,1)
+    check(game.finished and not game.won, "Early release hits the second train")
+    game.reset(31)
+    game.wave.resize(1)
+    _dispatch(game)
+    check(game.score == 220, "Quick safe green adds 100 to a correct arrival")
+    game.reset(31)
+    game.wave.resize(1)
+    _advance_for(game,3.8)
+    _dispatch(game)
+    check(game.score == 120, "Later release still permits a perfect delivery")
+    game.reset(35)
+    game.wave.resize(1)
+    var fork: String = game.config.entries[game.wave[0].entry]
+    var desired: int = game.routes[fork].find(game.wave[0].target)
+    _dispatch(game)
+    check(game.won and game.switches[fork] == 1-desired and game.switches.J2 != game.switches.J3, "Both linked forks flip after routing")
+    game.reset(40)
+    var entries := {}
+    for spec in game.wave:
+        if spec.counter:
+            entries[spec.entry] = true
+    check(entries.size() == 3 and game.config.swap and game.config.auto and game.config.linked, "Finale uses opposing traffic at all three entries")
+    var legacy := FileAccess.open(TEST_SAVE,FileAccess.WRITE)
+    legacy.store_string(JSON.stringify({"unlocked":20,"completed":20,"best":{"20":{"stars":3,"score":4200}}}))
+    legacy.close()
+    var migrated := SaveGame.read_progress(TEST_SAVE)
+    check(migrated.unlocked == 21 and migrated.best["20"].score == 4200 and migrated.best["20"].stars == 3, "Old finale saves resume on 21 with records intact")
+
 func _test_depot() -> void:
     var depot := Depot.new(DEPOT_SAVE)
     depot.select("amber",11)
@@ -264,6 +330,29 @@ func _test_ui() -> void:
         ui._act("primary")
         ui._act("retry")
         check(ui.mode == "playing","Retry skips lesson")
+    ui.progress_data.unlocked = 40
+    ui._start_level(25,true)
+    for i in range(8):
+        ui._process(0.1)
+    ui._sync_board_buttons()
+    check(ui.buttons.has("signal") and ui.game.green,"Active light creates a touch target")
+    var click := InputEventMouseButton.new()
+    click.button_index = MOUSE_BUTTON_LEFT
+    click.pressed = true
+    click.position = ui.origin+ui.board.project_point(ui.board.light_position(ui.game.signal_entry()))
+    ui._gui_input(click)
+    check(not ui.game.green,"Tap the rendered signal to stop automatic departure")
+    var key := InputEventKey.new()
+    key.keycode = KEY_S
+    key.pressed = true
+    ui._back()
+    ui._input(key)
+    check(not ui.game.green,"Paused traffic ignores signal shortcuts")
+    ui._back()
+    ui._input(key)
+    check(ui.game.green,"S changes the active signal")
+    ui._act("retry")
+    check(ui.game.oncoming.is_empty() and ui.game.signal_entry() == "" and not ui.game.green,"Restart clears all signal state")
     ui.free()
 
 class TestAd:

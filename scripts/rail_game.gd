@@ -10,6 +10,9 @@ const Route = preload("res://scripts/route.gd")
 const STATIONS = LevelData.STATIONS
 const SWITCH_IDS: Array[String] = ["J1", "J2", "J3"]
 const WARNING_TIME := 1.6
+const SIGNAL_WINDOW := 2.8
+const COUNTER_TIME := 2.25
+const CONVOY_GAP := 0.95
 const MIN_GAP := 1.25
 const ENDLESS_LOOKAHEAD := 12
 const ENDLESS_MAX_STAGE := 8
@@ -47,6 +50,11 @@ var lives: int = 1
 var finished: bool = false
 var won: bool = false
 var swapped := false
+var green := false
+var oncoming: Array[Dictionary] = []
+var signal_notice := ""
+var notice_until := 0.0
+var _announced := -1
 var mail_count := 0
 var charge_until := 0.0
 var revived := false
@@ -70,7 +78,7 @@ func _build_tracks(order: Array) -> void:
     if is_endless():
         _build_endless_tracks(order)
         return
-    var layout: Array = LevelData.MAPS[config.map]
+    var layout: Array = (LevelData.SIGNAL_MAPS if config.signals else LevelData.MAPS)[config.map]
     positions = {"J1":layout[0], "J2":layout[1], "J3":layout[2]}
     positions.SPAWN = Vector2(positions.J1.x, 966)
     positions.WEST = Vector2(79, 912)
@@ -197,6 +205,7 @@ func reset_challenge(layout: Dictionary) -> void:
     if config.linked:
         switches.J3 = 1
     swapped = false
+    _reset_signals()
     mail_count = 0
     charge_until = 0.0
     next_spawn = 0
@@ -407,14 +416,86 @@ func _space_arrivals() -> void:
         for id in crossings:
             if last.has(id):
                 delay = maxf(delay, last[id] + MIN_GAP - spec.at - crossings[id])
+        if spec.get("counter",0) > 0:
+            # Keep the entrance clear before a train starts out in reverse.
+            var fork: String = config.entries[spec.entry]
+            if last.has(fork):
+                delay = maxf(delay, last[fork] + 0.65 + WARNING_TIME - spec.at)
         spec.at += delay
         for id in crossings:
             last[id] = spec.at + crossings[id]
+        last[branch] = spec.at + travel
 
 func warning_entry() -> String:
     if next_spawn == wave.size() or next_arrival_in() > WARNING_TIME:
         return ""
     return wave[next_spawn].entry
+
+func _reset_signals() -> void:
+    _announced = -1
+    green = false
+    oncoming.clear()
+    signal_notice = ""
+    notice_until = 0.0
+
+func signal_entry() -> String:
+    if next_spawn >= wave.size() or not wave[next_spawn].get("gated",false):
+        return ""
+    return warning_entry()
+
+func toggle_signal() -> bool:
+    if finished or signal_entry().is_empty():
+        return false
+    green = not green
+    return true
+
+func clear_at() -> float:
+    var spec := wave[next_spawn]
+    var count: int = spec.counter
+    return spec.at if count == 0 else spec.at - WARNING_TIME + COUNTER_TIME + (count-1)*CONVOY_GAP
+
+func signal_time_left() -> float:
+    return maxf(0, clear_at() + SIGNAL_WINDOW - elapsed) if signal_entry() != "" else 0.0
+
+func _update_signals() -> void:
+    var entry := signal_entry()
+    if entry != "" and _announced != next_spawn:
+        _announced = next_spawn
+        green = config.auto
+        var spec := wave[next_spawn]
+        for i in range(spec.counter):
+            oncoming.append({"entry":entry, "at":spec.at - WARNING_TIME + i*CONVOY_GAP, "progress":1.0})
+    for other in oncoming:
+        other.progress = 1.0 - (elapsed - other.at) / COUNTER_TIME
+    while not oncoming.is_empty() and oncoming.front().progress <= 0.0:
+        oncoming.pop_front()
+
+# Only future departures slide with a held signal. Trains already on the
+# board keep moving. A missed slot counts once, like a wrong destination.
+func _dispatch_signal(spec: Dictionary) -> bool:
+    if not green and signal_time_left() > 0:
+        return false
+    var delay: float = elapsed - spec.at
+    if not green:
+        processed += 1
+        _miss(next_spawn, spec.target, spec.entry, "Истекло время на светофоре.")
+        signal_notice = "Рейс пропущен. Дай зелёный вовремя!"
+        notice_until = elapsed + 1.6
+        next_spawn += 1
+    else:
+        spec.fast_signal = config.bonus and elapsed - clear_at() <= 1.0
+    for i in range(next_spawn,wave.size()):
+        wave[i].at += delay
+    return green
+
+func _miss(id: int, target: String, station: String, reason: String) -> void:
+    mistakes += 1
+    arrival.emit(station,0)
+    combo = 0
+    if mistakes >= lives:
+        fatal_id = id
+        fatal_target = target
+        _fail(reason)
 
 func toggle_switch(id: String) -> void:
     if finished or not switches.has(id) or (is_endless() and id not in active_switch_ids()):
@@ -487,6 +568,7 @@ func revive() -> bool:
         next_spawn -= 1
         wave[next_spawn] = wave[fatal_id].duplicate()
         wave[next_spawn].at = elapsed + WARNING_TIME
+        _reset_signals()
     elif _has_stranded_train():
         # A second wrong turn may already be irreversible. Reissue only the
         # trains still on the map, preserving their gaps and the next departures.
@@ -502,6 +584,9 @@ func revive() -> bool:
         for i in range(next_spawn,wave.size()):
             wave[i].at += delay
         trains.clear()
+        _reset_signals()
+    if config.signals:
+        _update_signals()
     return true
 
 func _has_stranded_train() -> bool:
@@ -526,8 +611,14 @@ func advance(delta: float) -> void:
         if dt <= 0.0:
             return
     elapsed += dt
+    if config.signals:
+        _update_signals()
     while next_spawn < wave.size() and float(wave[next_spawn]["at"]) <= elapsed:
         var spec: Dictionary = wave[next_spawn]
+        if spec.get("gated",false) and not _dispatch_signal(spec):
+            if finished:
+                return
+            break
         trains.append({
             "id": spawned_count(),
             "at": float(spec.at),
@@ -535,6 +626,7 @@ func advance(delta: float) -> void:
             "to": config.entries[spec.entry],
             "progress": 0.0,
             "target": str(spec["target"]),
+            "fast_signal": spec.get("fast_signal", false),
             "speed": float(spec["speed"]),
             "kind": str(spec["kind"]),
             "transfer": spec.transfer, "spring": spec.get("spring",false),
@@ -584,6 +676,8 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 combo += 1
                 best_combo = maxi(best_combo, combo)
                 var earned := 100 + mini(combo * 20, 200)
+                if train.get("fast_signal", false):
+                    earned += 100
                 if train.get("stamped", false):
                     earned += 150
                     mail_count += 1
@@ -594,13 +688,7 @@ func _move_train(train: Dictionary, dt: float) -> bool:
                 score += earned
                 arrival.emit(arrived, earned)
             else:
-                mistakes += 1
-                arrival.emit(arrived, 0)
-                combo = 0
-                if mistakes >= lives:
-                    fatal_id = train.id
-                    fatal_target = train.target
-                    _fail("Поезд прибыл не на свою станцию.")
+                _miss(train.id, train.target, arrived, "Поезд прибыл не на свою станцию.")
             return false
         train["from"] = arrived
         train["to"] = outbound(arrived)
@@ -609,10 +697,19 @@ func _move_train(train: Dictionary, dt: float) -> bool:
         var spring: bool = train.get("spring",false) if is_endless() else config.spring
         if spring and arrived == "J1":
             switches.J1 = 0
+        if config.flip and arrived in ["J2","J3"]:
+            toggle_switch(arrived)
         train["progress"] = 0.0
     return true
 
 func _check_collisions() -> void:
+    for other in oncoming:
+        if other.progress > 1.0:
+            continue
+        for train in trains:
+            if train.from == other.entry and (other.progress-train.progress)*tracks[other.entry].length < 60:
+                _fail("Столкновение! Пропусти встречный на красный.")
+                return
     for i in range(trains.size()):
         for j in range(i + 1, trains.size()):
             var a: Dictionary = trains[i]
